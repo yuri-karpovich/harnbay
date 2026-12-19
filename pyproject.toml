@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harnbay"
+version = "0.1.0"
+description = "Per-directory MCP, plugin, skill, and rule manager for AI coding agents (Claude Code, Codex, Antigravity)."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Yuri Karpovich" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/yuri-karpovich/harnbay"
+Repository = "https://github.com/yuri-karpovich/harnbay"
+Issues = "https://github.com/yuri-karpovich/harnbay/issues"
+
+[project.scripts]
+hb = "harnbay.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["harnbay*"]
