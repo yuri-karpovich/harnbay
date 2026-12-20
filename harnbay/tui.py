@@ -673,10 +673,15 @@ class TuiModel:
         sp = item.source_layer.resolve()
         if sp == self.active_toml_path:
             base = "● Here"
+        elif sp.parent == self.catalog.home_dir:
+            base = "Global (~)"
         else:
-            role, name = self.layer_role_and_name(sp.parent)
-            base = f"{role.title()} ({name})"
-        return f"{base} · plugin" if item.via_plugin else base
+            role, _ = self.layer_role_and_name(sp.parent)
+            dir_disp = short_home_path(sp.parent, self.catalog.home_dir)
+            base = f"{role.title()} ({dir_disp})"
+        if not item.enabled:
+            return f"Off ({base})" if base != "● Here" else base
+        return f"{base} · via plugin" if item.via_plugin else base
 
     # ── Unified Hierarchy Tree API ──
     def tree_nodes(self) -> list[TreeNode]:
@@ -937,26 +942,48 @@ class TuiModel:
 
         # Project mode item header
         item: ResolvedItem = getattr(self.profile, target.section)[target.key]
-        eff = ("ON" if item.enabled else "OFF") + (
-            f" (@{item.variant})" if item.variant and item.variant != "default" else ""
-        )
-        if target.partial_summary:
-            eff = f"PARTIAL {target.partial_summary}"
+        is_var_child = target.kind in ("mcp_variant", "rule_variant") and bool(target.variant)
         loc_tbl = self._local_section_dict(target.section)
         loc_v = loc_tbl.get(target.key)
-        loc = "inherit" if loc_v is None else repr(loc_v)
+
+        if is_var_child and target.variant:
+            is_this_on = bool(item.enabled and item.variant == target.variant)
+            if is_this_on:
+                eff = "ON"
+            elif item.enabled and item.variant and item.variant != "default":
+                eff = f"OFF · active: @{item.variant}"
+            else:
+                eff = "OFF"
+            title_key = f"{target.section}.{target.key}@{target.variant}"
+            if loc_v == f"@{target.variant}":
+                loc = repr(loc_v)
+            elif loc_v is not None:
+                loc = f"not selected (layer sets {loc_v!r})"
+            else:
+                loc = "inherit"
+            shown_tags = target.tags
+        else:
+            eff = ("ON" if item.enabled else "OFF") + (
+                f" (@{item.variant})" if item.variant and item.variant != "default" else ""
+            )
+            if target.partial_summary:
+                eff = f"PARTIAL {target.partial_summary}"
+            title_key = f"{target.section}.{target.key}"
+            loc = "inherit" if loc_v is None else repr(loc_v)
+            shown_tags = item.tags or target.tags
+
         hdr = [
-            f"{target.section}.{target.key}  [{eff}]  ({'✎ native' if target.is_native else '🔒 marketplace'})",
+            f"{title_key}  [{eff}]  ({'✎ native' if target.is_native else '🔒 marketplace'})",
             f"In {self.layer_display_title(self.active_dir)}: {loc}",
         ]
         meta_bits: list[str] = []
         if target.origin_registry:
-            meta_bits.append(f"reg: {target.origin_registry}")
+            meta_bits.append(f"registry: {target.origin_registry}")
         if target.variants_available:
             meta_bits.append("variants: " + "/".join(f"@{v}" for v in target.variants_available))
-        if item.tags:
-            meta_bits.append("tags: " + " ".join(f"#{t}" for t in item.tags))
-        if item.via_plugin:
+        if shown_tags:
+            meta_bits.append("tags: " + " ".join(f"#{t}" for t in shown_tags))
+        if item.via_plugin and (not is_var_child or (item.enabled and item.variant == target.variant)):
             meta_bits.append(f"via: {item.via_plugin}")
         if target.section in ("skills", "plugins") and set(target.targets) != set(VALID_CLIENTS):
             meta_bits.append("drivers: " + ",".join(target.targets))
@@ -968,7 +995,10 @@ class TuiModel:
             trail = " -> ".join(
                 f"{short_home_path(st.layer_path, home)}={st.value!r}" for st in item.steps
             )
-            hdr.append(f"Origin: {trail}")
+            if is_var_child and item.enabled and item.variant and item.variant != target.variant:
+                hdr.append(f"Active (@{item.variant}): {trail}")
+            else:
+                hdr.append(f"Origin: {trail}")
         if target.edit_path is not None:
             hdr.append(f"Source: {short_home_path(target.edit_path, home)}")
         elif src_p is not None:
@@ -1397,8 +1427,8 @@ class TuiModel:
             meta_bits.append("tags: " + " ".join(f"#{t}" for t in item.tags))
         if item.via_plugin:
             meta_bits.append(f"via: {item.via_plugin}")
-        if target.section in ("skills", "plugins") and set(target.targets) != set(VALID_CLIENTS):
-            meta_bits.append("drivers: " + ",".join(target.targets))
+        if target_row.section in ("skills", "plugins") and set(item.targets) != set(VALID_CLIENTS):
+            meta_bits.append("drivers: " + ",".join(item.targets))
         if meta_bits:
             lines.append(" · ".join(meta_bits))
 
@@ -1684,9 +1714,11 @@ def _build_move_candidates(model: TuiModel, query: str) -> list[_MoveCandidate]:
 
 
 def _compact_source_label(label: str) -> str:
-    s = label.replace(" · plugin", "").strip()
+    s = label.replace(" · via plugin", "").replace(" · plugin", "").strip()
     if s == "Global (~)":
         return "~"
+    if s.startswith("Off (") and s.endswith(")"):
+        return "Off"
     for prefix in ("Group (", "Project ("):
         if s.startswith(prefix) and s.endswith(")"):
             return s[len(prefix) : -1]
@@ -1705,7 +1737,7 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
     if mode == "project":
         if node.kind == "marketplace":
             left = f"{indent}{branch_c}🌐 {node.title} {node.subtitle}"
-            right = node.origin_registry or ""
+            right = f"{{reg:{node.origin_registry}}}" if node.origin_registry else ""
         elif node.kind in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp"):
             sub = f" {node.subtitle}" if node.subtitle else ""
             left = f" {indent}{branch_c}[skip] {node.title}{sub}"
@@ -1721,7 +1753,11 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
                 st_b = "[ON ]" if node.enabled else "[off]"
             sub = f" {node.subtitle}" if node.subtitle else ""
             left = f"{pin}{indent}{branch_c}{st_b} {node.title}{sub}"
-            if node.kind in ("plugin_skill", "plugin_mcp") and node.local_value is None and node.source_label.endswith(" · plugin"):
+            if (
+                node.kind in ("plugin_skill", "plugin_mcp")
+                and node.local_value is None
+                and node.source_label.endswith((" · via plugin", " · plugin"))
+            ):
                 right = ""
             else:
                 right = node.source_label
@@ -1729,7 +1765,7 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
         sub = f" {node.subtitle}" if node.subtitle else ""
         t_s = (" " + " ".join(f"#{t}" for t in node.tags[:2])) if node.tags else ""
         left = f" {indent}{branch_c}{own_c}{node.title}{sub}{t_s}"
-        right = f"{{{node.origin_registry}}}" if node.origin_registry else ""
+        right = f"{{reg:{node.origin_registry}}}" if node.origin_registry else ""
 
     if right and disp_cols(left) + 2 + disp_cols(right) > width:
         right = _compact_source_label(right)

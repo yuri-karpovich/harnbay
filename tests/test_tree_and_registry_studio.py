@@ -180,6 +180,28 @@ priority = 20
         self.assertEqual(tui.profile.rules["git"].variant, "personal")
         self.assertTrue(tui.profile.rules["git"].enabled)
 
+        # Inspecting inactive sibling `@corp` variant node must show `@corp`'s own `#corp` tags & `registry: core` (not `#personal`)!
+        tui.drafts[proj / ".harnbay.toml"] = '[mcp]\ngithub = "@personal"\n'
+        tui._refresh_profile()
+        nodes_v = tui.tree_nodes()
+        corp_var_node = next(n for n in nodes_v if n.node_id == "mcp_var:github@corp")
+        pers_var_node = next(n for n in nodes_v if n.node_id == "mcp_var:github@personal")
+        hdr_corp, _, _, _, prev_corp = tui.tree_node_header_and_preview(corp_var_node)
+        hdr_pers, _, _, _, prev_pers = tui.tree_node_header_and_preview(pers_var_node)
+        self.assertIn("mcp.github@corp  [OFF · active: @personal]", hdr_corp[0])
+        self.assertIn("registry: core", "\n".join(hdr_corp))
+        self.assertIn("#corp #ssh", "\n".join(hdr_corp))
+        self.assertNotIn("#personal", "\n".join(hdr_corp))
+        self.assertIn("Variant @corp:", "\n".join(prev_corp))
+        self.assertNotIn("Variant @personal:", "\n".join(prev_corp))
+        self.assertIn("mcp.github@personal  [ON]", hdr_pers[0])
+        self.assertIn("registry: personal", "\n".join(hdr_pers))
+        self.assertIn("#personal", "\n".join(hdr_pers))
+        # Inactive variant row right column must say `Off` (not registry name!), and marketplace row `{reg:core}`
+        self.assertEqual(corp_var_node.source_label, "Off")
+        mp_acme_node = next(n for n in nodes_v if n.node_id == "mp:acme-tools")
+        self.assertTrue(_format_tree_left_line(mp_acme_node, "project", 72).endswith("{reg:core}"))
+
         # Search query auto-expands collapsed subtrees to reveal deep skill match
         tui.set_all_tree_expanded(False)
         tui.search_query = "time-sheet"

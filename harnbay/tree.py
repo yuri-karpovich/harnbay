@@ -680,11 +680,12 @@ def build_hierarchy_tree(
                             variants_available=all_var_names,
                             enabled=is_active_v,
                             local_value=v_loc,
-                            source_label=_src_lbl(m_item, v_loc) if is_active_v else vs.origin_registry,
+                            source_label=_src_lbl(m_item, v_loc) if is_active_v else ("● Here" if v_loc is not None else "Off"),
                             tags=vs.tags,
                             edit_path=v_cat,
                             edit_line=v_line,
                             toml_headers=(f"mcp.{srv_name}.variants.{vn}",),
+                            preview_title=f"mcp.{srv_name}@{vn}",
                         ),
                         [],
                     )
@@ -835,11 +836,12 @@ def build_hierarchy_tree(
                             variants_available=all_r_vars,
                             enabled=is_act_rv,
                             local_value=rv_loc,
-                            source_label=_src_lbl(r_item, rv_loc) if is_act_rv else vs.origin_registry,
+                            source_label=_src_lbl(r_item, rv_loc) if is_act_rv else ("● Here" if rv_loc is not None else "Off"),
                             tags=vs.tags,
                             edit_path=vs.path if vs.is_native else None,
                             edit_line=1 if vs.is_native else None,
                             toml_headers=(f"rules.{rname}.variants.{vn}",),
+                            preview_title=f"rules.{rname}@{vn}",
                         ),
                         [],
                     )
@@ -1199,6 +1201,7 @@ def resolve_tree_node_preview(
     if node.preview_body:
         return node.edit_path, node.preview_body.splitlines()
     if node.section and node.key:
-        src_p, body = resolve_item_source(catalog, store, node.section, node.key, node.variant)
+        var_arg = None if (node.kind in ("mcp", "rule") and node.has_children) else node.variant
+        src_p, body = resolve_item_source(catalog, store, node.section, node.key, var_arg)
         return (node.edit_path or src_p), body.splitlines()
     return node.edit_path, ["(Select an item to preview its content)"]

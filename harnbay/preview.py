@@ -11,13 +11,20 @@ from .diagram import short_home_path
 from .store import Store
 
 
-def _extract_catalog_mcp_snippet(catalog_path: Path, server_name: str) -> str:
+def _extract_catalog_mcp_snippet(catalog_path: Path, server_name: str, variant: str | None = None) -> str:
     real_p = catalog_path.resolve() if catalog_path.exists() else catalog_path
     if not real_p.is_file():
         return ""
     raw_lines = real_p.read_text(encoding="utf-8").splitlines()
     hdr_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    prefixes = (f"mcp.{server_name}", f'mcp."{server_name}"')
+    if variant and variant != "default":
+        prefixes: tuple[str, ...] = (
+            f"mcp.{server_name}.variants.{variant}",
+            f'mcp."{server_name}".variants.{variant}',
+            f'mcp."{server_name}".variants."{variant}"',
+        )
+    else:
+        prefixes = (f"mcp.{server_name}", f'mcp."{server_name}"')
     collected: list[str] = []
     capturing = False
     for ln in raw_lines:
@@ -125,7 +132,13 @@ def resolve_item_source(
         target_path: Path | None = default_cat
         snippet_pairs: list[tuple[Path, str]] = []
         seen_cats: set[Path] = set()
-        for vname in sorted(entry.variants):
+        wanted_vnames = (
+            [variant]
+            if (variant and variant != "default" and variant in entry.variants)
+            else sorted(entry.variants)
+        )
+        only_single_var = len(wanted_vnames) == 1 and variant and variant != "default"
+        for vname in wanted_vnames:
             vspec = entry.variants[vname]
             rt = store.resolve_mcp_runtime(vspec)
             v_hdr = f"@{vname}" + (" (default)" if entry.default_variant == vname else "")
@@ -149,7 +162,7 @@ def resolve_item_source(
             v_cat = reg_by_name.get(vspec.origin_registry, default_cat)
             if v_cat not in seen_cats:
                 seen_cats.add(v_cat)
-                sn = _extract_catalog_mcp_snippet(v_cat, key)
+                sn = _extract_catalog_mcp_snippet(v_cat, key, vname if only_single_var else None)
                 if sn:
                     snippet_pairs.append((v_cat, sn))
                     target_path = v_cat
