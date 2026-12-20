@@ -38,6 +38,8 @@ class TreeNode:
     partial_summary: str = ""
     local_value: bool | str | None = None
     source_label: str = ""
+    is_pending: bool = False
+    pending_label: str = ""
     tags: tuple[str, ...] = ()
     targets: tuple[str, ...] = VALID_CLIENTS
     edit_path: Path | None = None
@@ -183,8 +185,8 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
                                 origin_registry=mp_src.origin_registry,
                                 key=f"{pname}:{sk_folder.name}",
                                 variant=mp_src.name,
-                                source_label="not in pick",
-                                preview_title=f"Skill `{sk_folder.name}` (in unpicked plugin `{pname}@{mp_src.name}`)",
+                                source_label="not in registry",
+                                preview_title=f"Skill `{sk_folder.name}` (in `{pname}@{mp_src.name}` · not in registry)",
                                 preview_body=sk_md.read_text(encoding="utf-8"),
                             ),
                             [],
@@ -212,8 +214,8 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
                                         origin_registry=mp_src.origin_registry,
                                         key=srv_nm,
                                         variant=mp_src.name,
-                                        source_label="not in pick",
-                                        preview_title=f"Bundled MCP `{srv_nm}` (in unpicked `{pname}@{mp_src.name}`)",
+                                        source_label="not in registry",
+                                        preview_title=f"Bundled MCP `{srv_nm}` (in `{pname}@{mp_src.name}` · not in registry)",
                                         preview_body=json.dumps({srv_nm: srv_cfg}, indent=2, ensure_ascii=False),
                                     ),
                                     [],
@@ -227,10 +229,10 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
                 bits.append(f"{len(sk_names)} sk")
             if mcp_names:
                 bits.append(f"{len(mcp_names)} mcp")
-            bits.append("not in pick")
+            bits.append("not in registry")
             prev_lines = [
-                f"Plugin      : {pname}@{mp_src.name} (excluded by `pick`)",
-                f"Registry    : {mp_src.origin_registry}",
+                f"Plugin      : {pname}@{mp_src.name} (not in registry)",
+                f"Registry    : {mp_src.origin_registry} (marketplace already cloned locally)",
                 f"Version     : {meta['version']}",
             ]
             if author:
@@ -242,9 +244,10 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
                     f"Skills      : {', '.join(sk_names) if sk_names else '(none)'}",
                     f"Bundled MCP : {', '.join(mcp_names) if mcp_names else '(none)'}",
                     "",
-                    f"Status: Hidden by `pick = [...]` on `{mp_src.name}` in {mp_src.origin_registry}/catalog.toml.",
-                    "To add to your catalog: switch to Registry Studio [g] and press [i] on this plugin,",
-                    f"or run:  hb registry pick {mp_src.name} +{pname}",
+                    f"Status: Available on disk inside `{mp_src.name}`, but not added to registry `{mp_src.origin_registry}` yet.",
+                    f"• Press [i] right here in TUI to add `{pname}` to registry `{mp_src.origin_registry}`.",
+                    f"• Press [Space] in Project TUI to add `{pname}` to registry AND enable it in this project!",
+                    f"• CLI:  hb registry include {mp_src.name} +{pname}",
                 ]
             )
             local_unpicked.append(
@@ -261,8 +264,8 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
                         origin_registry=mp_src.origin_registry,
                         key=pname,
                         variant=mp_src.name,
-                        source_label="not in pick",
-                        preview_title=f"Unpicked Plugin `{pname}@{mp_src.name}`",
+                        source_label="not in registry",
+                        preview_title=f"Marketplace Plugin `{pname}@{mp_src.name}` (not in registry)",
                         preview_body="\n".join(prev_lines),
                     ),
                     children,
@@ -324,6 +327,12 @@ def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode
     return result
 
 
+def _redepth_raw_node(rn: _RawNode, new_depth: int, new_parent_id: str | None = None) -> _RawNode:
+    upd_parent = rn.node.parent_id if new_parent_id is None else new_parent_id
+    new_node = TreeNode(**{**rn.node.__dict__, "depth": new_depth, "parent_id": upd_parent})
+    return _RawNode(new_node, [_redepth_raw_node(ch, new_depth + 1, new_node.node_id) for ch in rn.children])
+
+
 def build_hierarchy_tree(
     catalog: Catalog,
     store: Store,
@@ -334,25 +343,57 @@ def build_hierarchy_tree(
     profile: ResolvedProfile | None = None,
     local_sections: dict[str, dict[str, Any]] | None = None,
     source_label_fn: Any = None,
+    pending_fn: Any = None,
+    frozen_order: dict[str, tuple[int, int, str, str]] | None = None,
     registry_filter: str | None = None,
     filter_name: str = "All",
     search_query: str = "",
     show_unpicked: bool = False,
+    include_unpicked_groups: bool = False,
 ) -> tuple[list[TreeNode], set[str]]:
     """Build flattened visible tree rows for either Project TUI or Registry Studio."""
     reg_cats = _reg_catalog_map(catalog)
     default_cat = catalog.default_write_registry().catalog_path.resolve()
     loc_secs = local_sections or {}
     has_query_or_filter = bool(search_query.strip()) or (mode == "project" and filter_name != "All")
+    is_project = mode == "project"
 
     if not default_expanded_Ready:
         expanded_ids = set(expanded_ids) | {"root:plugins", "root:mcp", "root:rules", "root:skills", "root:config"}
-        for mp_name in catalog.marketplaces:
-            expanded_ids.add(f"mp:{mp_name}")
+        if not is_project:
+            for mp_name in catalog.marketplaces:
+                expanded_ids.add(f"mp:{mp_name}")
         if profile is not None:
-            for d_plug in profile.decomposed_plugins:
-                for pspec in catalog.plugins_by_name.get(d_plug, ()):
+            is_editing_home = profile.target_dir == catalog.home_dir
+            for pspec in catalog.plugins_by_id.values():
+                pname = pspec.name
+                p_it = profile.plugins.get(pname)
+                provs = catalog.plugins_by_name.get(pname, ())
+                chosen_mp = (p_it.variant if p_it and p_it.variant else (provs[0].marketplace if provs else pspec.marketplace))
+                if chosen_mp != pspec.marketplace:
+                    continue
+                has_active_child_sk = any(profile.skills[sk].enabled for sk in pspec.skills if sk in profile.skills)
+                if pname in profile.decomposed_plugins or (not (p_it and p_it.enabled) and has_active_child_sk):
                     expanded_ids.add(f"plugin:{pspec.full_id}")
+                elif is_project and p_it is not None and p_it.enabled:
+                    from_non_base = is_editing_home or (
+                        p_it.source_layer is not None and p_it.source_layer.parent != catalog.home_dir
+                    )
+                    if from_non_base:
+                        expanded_ids.add(f"plugin:{pspec.full_id}")
+            if is_project:
+                for srv_nm, m_it in profile.mcp.items():
+                    if m_it.enabled and (
+                        is_editing_home
+                        or (m_it.source_layer is not None and m_it.source_layer.parent != catalog.home_dir)
+                    ):
+                        expanded_ids.add(f"mcp:{srv_nm}")
+                for r_nm, r_it in profile.rules.items():
+                    if r_it.enabled and (
+                        is_editing_home
+                        or (r_it.source_layer is not None and r_it.source_layer.parent != catalog.home_dir)
+                    ):
+                        expanded_ids.add(f"rule:{r_nm}")
 
     def _loc_val(sec: str, key: str) -> Any:
         tbl = loc_secs.get(sec, {})
@@ -371,8 +412,15 @@ def build_hierarchy_tree(
 
     roots: list[_RawNode] = []
 
-    # ── 1. Marketplaces & Plugins (strictly read-only content, registry-owned declaration) ──
+    def _check_pending(sec: str | None, k: str | None, var: str | None, kind: str) -> tuple[bool, str]:
+        if pending_fn is None or sec is None or k is None:
+            return (False, "")
+        return tuple(pending_fn(sec, k, var, kind))
+
+    # ── 1. Plugins (flat in Project TUI; grouped under Marketplaces in Registry Studio) ──
     mp_children: list[_RawNode] = []
+    flat_project_plugins: list[_RawNode] = []
+
     for mp_name, mp_src in sorted(catalog.marketplaces.items()):
         if registry_filter and mp_src.origin_registry != registry_filter:
             continue
@@ -383,19 +431,37 @@ def build_hierarchy_tree(
             key=lambda x: x.name,
         )
 
+        p_depth = 1 if is_project else 2
+        ch_depth = 2 if is_project else 3
+        p_parent = "root:plugins" if is_project else f"mp:{mp_name}"
+
         p_nodes: list[_RawNode] = []
         for pspec in mp_plugins:
             p_item = profile.plugins.get(pspec.name) if profile else None
             p_loc = _loc_val("plugins", pspec.name)
-            is_selected_mp = (
-                p_item is not None
-                and p_item.enabled
-                and (p_item.variant or catalog.plugins_by_name[pspec.name][0].marketplace) == mp_name
-            )
+            provs_for_p = catalog.plugins_by_name.get(pspec.name, ())
+            def_mp_for_p = provs_for_p[0].marketplace if provs_for_p else mp_name
+            is_primary_or_sel_mp = (p_item.variant or def_mp_for_p) == mp_name if p_item else (def_mp_for_p == mp_name)
+            is_selected_mp = bool(p_item is not None and p_item.enabled and is_primary_or_sel_mp)
             partial_str = ""
-            if profile and is_selected_mp and pspec.name in profile.decomposed_plugins:
+            if profile and is_primary_or_sel_mp:
                 on_sk = sum(1 for sk in pspec.skills if profile.skills[sk].enabled)
-                partial_str = f"{on_sk}/{len(pspec.skills)}"
+                on_mcp = sum(
+                    1
+                    for srv in pspec.mcp_servers
+                    if profile.mcp[srv].enabled
+                    and (
+                        catalog.expected_plugin_mcp_variant(pspec.name, srv) is None
+                        or profile.mcp[srv].variant == catalog.expected_plugin_mcp_variant(pspec.name, srv)
+                    )
+                    and (is_selected_mp or profile.mcp[srv].via_plugin == pspec.name)
+                )
+                total_parts = len(pspec.skills) + len(pspec.mcp_servers)
+                on_parts = on_sk + on_mcp
+                if is_selected_mp and pspec.name in profile.decomposed_plugins and total_parts > 0:
+                    partial_str = f"{on_parts}/{total_parts}"
+                elif not is_selected_mp and on_sk > 0 and total_parts > 0:
+                    partial_str = f"{on_sk}/{total_parts}"
 
             pl_children: list[_RawNode] = []
             for sk_key in pspec.skills:
@@ -410,7 +476,7 @@ def build_hierarchy_tree(
                 sk_node = TreeNode(
                     node_id=f"plugin_skill:{pspec.full_id}:{sk_key}",
                     parent_id=f"plugin:{pspec.full_id}",
-                    depth=3,
+                    depth=ch_depth,
                     kind="plugin_skill",
                     title=sk_spec.name,
                     subtitle=sk_drv_sub,
@@ -445,7 +511,7 @@ def build_hierarchy_tree(
                 pm_node = TreeNode(
                     node_id=f"plugin_mcp:{pspec.full_id}:{srv_name}",
                     parent_id=f"plugin:{pspec.full_id}",
-                    depth=3,
+                    depth=ch_depth,
                     kind="plugin_mcp",
                     title=f"mcp: {srv_name}",
                     subtitle=f"@{expected_v}" if expected_v and expected_v != "default" else "",
@@ -468,23 +534,31 @@ def build_hierarchy_tree(
 
             provs = catalog.plugins_by_name.get(pspec.name, ())
             p_var_opts = tuple(p.marketplace for p in provs) if len(provs) > 1 else ()
-            cnt_bits: list[str] = []
-            if pspec.skills:
-                cnt_bits.append(f"{len(pspec.skills)} sk")
-            if pspec.mcp_servers:
-                cnt_bits.append(f"{len(pspec.mcp_servers)} mcp")
-            if pspec.has_hooks:
-                cnt_bits.append("hook")
-            if set(pspec.targets) != set(VALID_CLIENTS):
-                cnt_bits.append("drivers:" + ",".join(pspec.targets))
-            p_sub = f"({', '.join(cnt_bits)})" if cnt_bits else ""
+            p_title = pspec.name
+            if is_project:
+                p_sub = (
+                    f"[drivers:{','.join(pspec.targets)}]"
+                    if set(pspec.targets) != set(VALID_CLIENTS)
+                    else ""
+                )
+            else:
+                cnt_bits: list[str] = []
+                if pspec.skills:
+                    cnt_bits.append(f"{len(pspec.skills)} sk")
+                if pspec.mcp_servers:
+                    cnt_bits.append(f"{len(pspec.mcp_servers)} mcp")
+                if pspec.has_hooks:
+                    cnt_bits.append("hook")
+                if set(pspec.targets) != set(VALID_CLIENTS):
+                    cnt_bits.append("drivers:" + ",".join(pspec.targets))
+                p_sub = f"({', '.join(cnt_bits)})" if cnt_bits else ""
 
             p_node = TreeNode(
                 node_id=f"plugin:{pspec.full_id}",
-                parent_id=f"mp:{mp_name}",
-                depth=2,
+                parent_id=p_parent,
+                depth=p_depth,
                 kind="plugin",
-                title=pspec.name,
+                title=p_title,
                 subtitle=p_sub,
                 has_children=bool(pl_children),
                 is_native=False,
@@ -502,23 +576,83 @@ def build_hierarchy_tree(
             )
             p_nodes.append(_RawNode(p_node, pl_children))
 
+        if is_project:
+            flat_project_plugins.extend(p_nodes)
+            if show_unpicked:
+                for unp_rn in _scan_unpicked_marketplace_nodes(mp_src):
+                    if unp_rn.node.kind != "unpicked_plugin":
+                        # Skip third-party external Git URL directory listings in Project TUI
+                        continue
+                    re_unp = _redepth_raw_node(unp_rn, 1, "root:plugins")
+                    flat_project_plugins.append(re_unp)
+            continue
+
         picked_titles = [n.node.title for n in p_nodes]
         picked_count = len(p_nodes)
-        extra_unpicked = _scan_unpicked_marketplace_nodes(mp_src) if show_unpicked else []
-        if extra_unpicked:
-            p_nodes.extend(extra_unpicked)
+        scanned_unpicked = _scan_unpicked_marketplace_nodes(mp_src) if (show_unpicked or include_unpicked_groups) else []
+        local_unpicked_rns = [rn for rn in scanned_unpicked if rn.node.kind == "unpicked_plugin"]
+        ext_unpicked_rns = [rn for rn in scanned_unpicked if rn.node.kind == "external_plugin"]
+        extra_unpicked_count = 0
+        if show_unpicked and local_unpicked_rns:
+            p_nodes.extend(local_unpicked_rns)
+            extra_unpicked_count = len(local_unpicked_rns)
+        elif include_unpicked_groups and local_unpicked_rns:
+            grp_id = f"unpicked_group:{mp_name}"
+            cnt_desc = f"{len(local_unpicked_rns)} not in registry"
+            redepthed_children = [_redepth_raw_node(rn, 3, grp_id) for rn in local_unpicked_rns]
+            grp_node = TreeNode(
+                node_id=grp_id,
+                parent_id=f"mp:{mp_name}",
+                depth=2,
+                kind="config_group",
+                title="Available in marketplace",
+                subtitle=f"({cnt_desc})",
+                has_children=True,
+                is_native=False,
+                origin_registry=mp_src.origin_registry,
+                key=mp_name,
+                preview_title=f"Available in `{mp_name}` ({cnt_desc})",
+                preview_body=(
+                    f"Local plugins already cloned inside `{mp_name}` that are not added to `{mp_src.origin_registry}/catalog.toml` yet.\n\n"
+                    "• Press [→] or [Space] to expand and read their SKILL.md / .mcp.json previews.\n"
+                    f"• Press [i] on any plugin inside this folder to add it to registry `{mp_src.origin_registry}`!"
+                ),
+            )
+            p_nodes.append(_RawNode(grp_node, redepthed_children))
+
+        if (show_unpicked or include_unpicked_groups) and ext_unpicked_rns:
+            ext_grp_id = f"external_group:{mp_name}"
+            redepthed_ext = [_redepth_raw_node(rn, 3, ext_grp_id) for rn in ext_unpicked_rns]
+            ext_grp_node = TreeNode(
+                node_id=ext_grp_id,
+                parent_id=f"mp:{mp_name}",
+                depth=2,
+                kind="config_group",
+                title="External Git directory links",
+                subtitle=f"({len(ext_unpicked_rns)} third-party repos)",
+                has_children=True,
+                is_native=False,
+                origin_registry=mp_src.origin_registry,
+                key=mp_name,
+                preview_title=f"External Third-Party Directory Links in `{mp_name}` ({len(ext_unpicked_rns)})",
+                preview_body=(
+                    f"`{mp_name}` lists {len(ext_unpicked_rns)} external third-party Git repositories in its marketplace.json directory.\n"
+                    "These are NOT cloned inside this marketplace; inspect any item to see its Git URL if you want to add it under [sources.marketplaces]."
+                ),
+            )
+            p_nodes.append(_RawNode(ext_grp_node, redepthed_ext))
 
         if mp_src.pick:
             if mp_src.total_local_plugins and mp_src.total_local_plugins > picked_count:
-                pick_note = f"{picked_count}/{mp_src.total_local_plugins} picked"
+                pick_note = f"{picked_count}/{mp_src.total_local_plugins} in registry"
             else:
-                pick_note = f"pick={len(mp_src.pick)}"
-            if extra_unpicked:
+                pick_note = f"{len(mp_src.pick)} in registry"
+            if extra_unpicked_count:
                 pick_note += " · all shown"
         else:
             pick_note = f"{picked_count} plugins"
-            if extra_unpicked:
-                pick_note += f" +{len(extra_unpicked)} ext"
+            if extra_unpicked_count:
+                pick_note += f" +{extra_unpicked_count} ext"
         if not mp_src.fetched:
             pick_note += ", lazy"
         mp_preview = [
@@ -526,7 +660,7 @@ def build_hierarchy_tree(
             f"Registry    : {mp_src.origin_registry}",
             f"Source kind : {mp_src.kind} ({mp_src.location})",
             f"Fetched     : {'yes' if mp_src.fetched else 'no (clones on demand)'}",
-            f"Pick filter : {', '.join(mp_src.pick) if mp_src.pick else '(all local plugins)'}",
+            f"In registry : {', '.join(mp_src.pick) if mp_src.pick else '(all local plugins)'}",
             f"Tags        : {' '.join('#' + t for t in mp_src.tags) if mp_src.tags else '(none)'}",
             f"Active list : {', '.join(picked_titles) or '(none)'}",
         ]
@@ -538,13 +672,13 @@ def build_hierarchy_tree(
                 else ""
             )
             mp_preview.append(
-                f"Not picked  : {', '.join(shown_unpicked)}{more_note} ({len(mp_src.unpicked_plugins)} hidden by pick)"
+                f"Not in reg  : {', '.join(shown_unpicked)}{more_note} ({len(mp_src.unpicked_plugins)} not in registry)"
             )
         mp_preview.extend(
             [
                 "",
                 "Note: Plugin & skill files belong to their marketplace repository (read-only in harnbay).",
-                "Press [a] in TUI to show/hide unpicked plugins, or [i] in Registry Studio to edit `pick = [...]`.",
+                "Press [i] on any plugin to add/remove it in your registry, or [a] to toggle showing all marketplace plugins.",
             ]
         )
         mp_node = TreeNode(
@@ -567,25 +701,25 @@ def build_hierarchy_tree(
         )
         mp_children.append(_RawNode(mp_node, p_nodes))
 
-    total_pl = sum(
-        sum(1 for ch in mp_n.children if ch.node.kind == "plugin")
-        for mp_n in mp_children
-    )
-    extra_pl = sum(
-        sum(1 for ch in mp_n.children if ch.node.kind != "plugin")
-        for mp_n in mp_children
-    )
-    on_pl = (
-        sum(1 for it in profile.plugins.values() if it.enabled)
-        if profile
-        else total_pl
-    )
-    extra_note = f" +{extra_pl} unpicked" if extra_pl else ""
-    pl_root_sub = (
-        f"({on_pl}/{total_pl}{extra_note})"
-        if mode == "project"
-        else f"({total_pl} plugins{extra_note} in {len(mp_children)} marketplaces)"
-    )
+    if is_project:
+        pl_top_children = flat_project_plugins
+        total_pl = sum(1 for rn in pl_top_children if rn.node.kind == "plugin")
+        extra_pl = sum(1 for rn in pl_top_children if rn.node.kind != "plugin")
+        on_pl = sum(1 for it in profile.plugins.values() if it.enabled) if profile else total_pl
+        extra_note = f" · +{extra_pl} not in registry" if extra_pl else ""
+        pl_root_title = "1: Plugins"
+        pl_root_sub = f"({on_pl} active{extra_note})"
+    else:
+        pl_top_children = mp_children
+        total_pl = sum(sum(1 for ch in mp_n.children if ch.node.kind == "plugin") for mp_n in mp_children)
+        extra_pl = sum(
+            sum(1 for ch in mp_n.children if ch.node.kind == "unpicked_plugin")
+            for mp_n in mp_children
+        )
+        extra_note = f" +{extra_pl} not in registry" if extra_pl else ""
+        pl_root_title = "1: Plugins & Marketplaces"
+        pl_root_sub = f"({total_pl} in registry{extra_note} across {len(mp_children)} marketplaces)"
+
     roots.append(
         _RawNode(
             TreeNode(
@@ -593,17 +727,17 @@ def build_hierarchy_tree(
                 parent_id=None,
                 depth=0,
                 kind="root",
-                title="1: Plugins & Marketplaces",
+                title=pl_root_title,
                 subtitle=pl_root_sub,
-                has_children=bool(mp_children),
+                has_children=bool(pl_top_children),
                 preview_title="Plugins & Marketplaces (Read-Only Content)",
                 preview_body=(
                     "Plugins, skills, and hooks are authored inside their own marketplace repositories.\n"
-                    "In Project TUI: expand any plugin to inspect its skills/MCPs or disable individual skills.\n"
-                    "In Registry Studio: inspect full contents, edit #tag overrides [t], or edit [sources.marketplaces] [o]."
+                    "In Project TUI: expand any plugin to inspect or toggle its individual skills & bundled MCPs.\n"
+                    "In Registry Studio ([g]): browse plugins grouped by marketplace, inspect unpicked plugins, or press [i] to edit `pick`."
                 ),
             ),
-            mp_children,
+            pl_top_children,
         )
     )
 
@@ -622,6 +756,16 @@ def build_hierarchy_tree(
 
         m_item = profile.mcp.get(srv_name) if profile else None
         m_loc = _loc_val("mcp", srv_name)
+        if (
+            is_project
+            and m_item is not None
+            and m_item.enabled
+            and m_item.via_plugin is not None
+            and m_loc is None
+            and not _check_pending("mcp", srv_name, m_item.variant, "mcp")[0]
+        ):
+            # Already shown directly under its active plugin in `1: Plugins` — do not duplicate as `via plugin`!
+            continue
         all_var_names = tuple(sorted(entry.variants))
         is_multi = len(entry.variants) > 1 or entry.default_variant is None or ("default" not in entry.variants)
 
@@ -637,7 +781,7 @@ def build_hierarchy_tree(
                         depth=1,
                         kind="mcp",
                         title=srv_name,
-                        subtitle=f"({vs.via_label})",
+                        subtitle="" if is_project else f"({vs.via_label})",
                         is_native=True,
                         origin_registry=vs.origin_registry,
                         overridden_registries=vs.overridden_registries,
@@ -670,7 +814,7 @@ def build_hierarchy_tree(
                             depth=2,
                             kind="mcp_variant",
                             title=f"@{vn}",
-                            subtitle=f"({vs.via_label})",
+                            subtitle="" if is_project else f"({vs.via_label})",
                             is_native=True,
                             origin_registry=vs.origin_registry,
                             overridden_registries=vs.overridden_registries,
@@ -680,7 +824,7 @@ def build_hierarchy_tree(
                             variants_available=all_var_names,
                             enabled=is_active_v,
                             local_value=v_loc,
-                            source_label=_src_lbl(m_item, v_loc) if is_active_v else ("● Here" if v_loc is not None else "Off"),
+                            source_label=_src_lbl(m_item, v_loc) if is_active_v else ("● Here" if v_loc is not None else ""),
                             tags=vs.tags,
                             edit_path=v_cat,
                             edit_line=v_line,
@@ -694,6 +838,15 @@ def build_hierarchy_tree(
             p_cat = reg_cats.get(first_vs.origin_registry, default_cat)
             p_line = find_toml_section_line(p_cat, (f"mcp.{srv_name}",))
             regs_str = "/".join(dict.fromkeys(vs.origin_registry for _, vs in matching_vars))
+            p_m_sub = (
+                (f"(@{m_item.variant})" if (m_item and m_item.enabled and m_item.variant) else "")
+                if is_project
+                else (
+                    f"(@{m_item.variant})"
+                    if (m_item and m_item.enabled and m_item.variant)
+                    else f"({len(matching_vars)} variants)"
+                )
+            )
             mcp_children.append(
                 _RawNode(
                     TreeNode(
@@ -702,7 +855,7 @@ def build_hierarchy_tree(
                         depth=1,
                         kind="mcp",
                         title=srv_name,
-                        subtitle=f"(@{m_item.variant})" if (m_item and m_item.enabled and m_item.variant) else f"({len(matching_vars)} variants)",
+                        subtitle=p_m_sub,
                         has_children=True,
                         is_native=True,
                         origin_registry=regs_str,
@@ -722,12 +875,9 @@ def build_hierarchy_tree(
                 )
             )
 
-    on_decl_mcp = (
-        sum(1 for srv, it in profile.mcp.items() if it.enabled and catalog.mcp[srv].declared_in_catalog)
-        if profile
-        else len(mcp_children)
-    )
-    mcp_root_sub = f"({on_decl_mcp}/{len(mcp_children)})" if mode == "project" else f"({len(mcp_children)} servers)"
+    on_decl_mcp = sum(1 for ch in mcp_children if ch.node.enabled) if is_project else len(mcp_children)
+    mcp_root_title = "2: Standalone MCP" if is_project else "2: MCP Servers"
+    mcp_root_sub = f"({on_decl_mcp} active)" if is_project else f"({len(mcp_children)} servers)"
     roots.append(
         _RawNode(
             TreeNode(
@@ -735,7 +885,7 @@ def build_hierarchy_tree(
                 parent_id=None,
                 depth=0,
                 kind="root",
-                title="2: MCP Servers",
+                title=mcp_root_title,
                 subtitle=mcp_root_sub,
                 has_children=bool(mcp_children),
                 preview_title="Registry-Native MCP Servers",
@@ -826,7 +976,7 @@ def build_hierarchy_tree(
                             depth=2,
                             kind="rule_variant",
                             title=f"@{vn}",
-                            subtitle=f"({vs.path.name})",
+                            subtitle="" if is_project else f"({vs.path.name})",
                             is_native=vs.is_native,
                             origin_registry=vs.origin_registry,
                             overridden_registries=vs.overridden_registries,
@@ -836,7 +986,7 @@ def build_hierarchy_tree(
                             variants_available=all_r_vars,
                             enabled=is_act_rv,
                             local_value=rv_loc,
-                            source_label=_src_lbl(r_item, rv_loc) if is_act_rv else ("● Here" if rv_loc is not None else "Off"),
+                            source_label=_src_lbl(r_item, rv_loc) if is_act_rv else ("● Here" if rv_loc is not None else ""),
                             tags=vs.tags,
                             edit_path=vs.path if vs.is_native else None,
                             edit_line=1 if vs.is_native else None,
@@ -860,7 +1010,15 @@ def build_hierarchy_tree(
                         depth=1,
                         kind="rule",
                         title=rname,
-                        subtitle=f"(@{r_item.variant})" if (r_item and r_item.enabled and r_item.variant) else f"({len(matching_rvars)} variants)",
+                        subtitle=(
+                            (f"(@{r_item.variant})" if (r_item and r_item.enabled and r_item.variant) else "")
+                            if is_project
+                            else (
+                                f"(@{r_item.variant})"
+                                if (r_item and r_item.enabled and r_item.variant)
+                                else f"({len(matching_rvars)} variants)"
+                            )
+                        ),
                         has_children=True,
                         is_native=all(vs.is_native for _, vs in matching_rvars),
                         origin_registry=regs_r_str,
@@ -881,7 +1039,7 @@ def build_hierarchy_tree(
             )
 
     on_rules = sum(1 for it in profile.rules.values() if it.enabled) if profile else len(rule_children)
-    rules_root_sub = f"({on_rules}/{len(catalog.rules)})" if mode == "project" else f"({len(rule_children)} entries)"
+    rules_root_sub = f"({on_rules} active)" if is_project else f"({len(rule_children)} entries)"
     roots.append(
         _RawNode(
             TreeNode(
@@ -1162,6 +1320,40 @@ def build_hierarchy_tree(
             )
         )
 
+    # Annotate pending changes bottom-up and apply stable section ordering in Project mode
+    reg_ranks = {r.name: idx for idx, r in enumerate(catalog.registries)}
+
+    def _default_project_sort_key(node: TreeNode) -> tuple[int, int, str, str]:
+        tier = 50 if node.kind in ("unpicked_plugin", "external_plugin") else (0 if node.enabled else 4)
+        r_rank = reg_ranks.get(node.origin_registry or "", 99)
+        grp_k = (node.variant or node.origin_registry or "").lower()
+        return (tier, r_rank, grp_k, node.title.lower())
+
+    def _post_process(rn: _RawNode) -> _RawNode:
+        processed_children = [_post_process(ch) for ch in rn.children]
+        n = rn.node
+        if is_project and n.kind == "root":
+            if frozen_order:
+                processed_children.sort(
+                    key=lambda ch: frozen_order.get(ch.node.node_id, _default_project_sort_key(ch.node))
+                )
+            else:
+                processed_children.sort(key=lambda ch: _default_project_sort_key(ch.node))
+
+        own_pend, own_plbl = _check_pending(n.section, n.key, n.variant, n.kind)
+        child_pend = any(ch.node.is_pending for ch in processed_children)
+        if own_pend or child_pend:
+            n = TreeNode(
+                **{
+                    **n.__dict__,
+                    "is_pending": True,
+                    "pending_label": own_plbl if own_pend else (n.pending_label or "modified"),
+                }
+            )
+        return _RawNode(n, processed_children)
+
+    roots = [_post_process(r) for r in roots]
+
     # Filter & flatten into visible list
     visible: list[TreeNode] = []
 
@@ -1172,7 +1364,10 @@ def build_hierarchy_tree(
 
     def _emit(rn: _RawNode, ancestor_matched: bool = False) -> None:
         n = rn.node
-        self_match = _node_matches_query_and_filter(n, mode=mode, filter_name=filter_name, query=search_query)
+        if n.is_pending and mode == "project" and filter_name in ("Enabled", "Local"):
+            self_match = True
+        else:
+            self_match = _node_matches_query_and_filter(n, mode=mode, filter_name=filter_name, query=search_query)
         child_match = any(_subtree_has_match(ch) for ch in rn.children)
 
         if has_query_or_filter and not (self_match or child_match or ancestor_matched):

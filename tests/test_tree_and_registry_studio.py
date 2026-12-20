@@ -16,10 +16,15 @@ from harnbay.preview import resolve_editor_command
 from harnbay.store import Store
 from harnbay.tui import (
     TuiModel,
+    _UiPalette,
+    _build_tree_row_segments,
+    _colorize_preview_header_line,
     _format_tree_left_line,
     _pad_cols,
+    _style_Wrapped_preview_body,
     _tail_fit,
     disp_cols,
+    normalize_hotkey,
     wrap_lines_to_width,
 )
 from tests.fixtures import make_fixture_home
@@ -145,11 +150,37 @@ priority = 20
         hist = HistoryManager(self.home)
         tui = TuiModel(cat, proj, ("agy", "codex"), store, hist)
 
+        # Default Project TUI: flat plugins (no marketplace wrapper nodes!), active project items auto-expanded at top!
+        default_nodes = tui.tree_nodes()
+        default_ids = [n.node_id for n in default_nodes]
+        self.assertNotIn("mp:acme-tools", default_ids)
+        self.assertIn("plugin:acme-suite@acme-tools", default_ids)
+        # `acme-suite` is enabled in `proj/.harnbay.toml` (`● Here`), so its skills are auto-expanded immediately!
+        self.assertIn("plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet", default_ids)
+        self.assertIn("mcp_var:github@corp", default_ids)
+        self.assertIn("rule_var:git@corp", default_ids)
+        # Active plugin `acme-suite` sorts above disabled plugins (`acme-triage`, `code-review`, etc.)
+        self.assertLess(
+            default_ids.index("plugin:acme-suite@acme-tools"),
+            default_ids.index("plugin:acme-triage@acme-tools"),
+        )
+        # Disabled plugins from the same `@marketplace` / registry group together contiguously (not interleaved by title!)
+        off_plugin_mps = [
+            n.variant
+            for n in default_nodes
+            if n.kind == "plugin" and not n.enabled and not n.partial_summary
+        ]
+        seen_mps: list[str] = []
+        for mp_v in off_plugin_mps:
+            if not seen_mps or seen_mps[-1] != mp_v:
+                self.assertNotIn(mp_v, seen_mps, f"Plugins of @{mp_v} must stay grouped contiguously: {off_plugin_mps}")
+                seen_mps.append(mp_v or "")
+
         # Expand entire tree and inspect parent -> child hierarchy
         tui.set_all_tree_expanded(True)
         nodes = tui.tree_nodes()
         ids = [n.node_id for n in nodes]
-        self.assertIn("mp:acme-tools", ids)
+        self.assertNotIn("mp:acme-tools", ids)
         self.assertIn("plugin:acme-suite@acme-tools", ids)
         self.assertIn("plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet", ids)
         self.assertIn("plugin_mcp:tracker-toolkit@acme-tools:tracker", ids)
@@ -160,14 +191,46 @@ priority = 20
         self.assertIn("rule_var:git@corp", ids)
         self.assertIn("rule_var:git@personal", ids)
 
-        # Disabling a single child skill inside `acme-suite` transitions parent plugin to PARTIAL 1/2!
-        sk_idx = ids.index("plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet")
+        # Stable row ordering + pending unapplied highlight on toggle:
+        # Toggling disabled `mcp:drawio` ON must NOT jump its position, must flag `is_pending=True`,
+        # and toggling it OFF again must revert draft cleanly (`dirty=False`, `is_pending=False`)!
+        top_before = [n.node_id for n in tui.tree_nodes() if n.depth == 1]
+        drawio_idx = [n.node_id for n in tui.tree_nodes()].index("mcp:drawio")
+        tui.tree_cursor = drawio_idx
+        tui.toggle_tree_node()
+        top_after_on = [n.node_id for n in tui.tree_nodes() if n.depth == 1]
+        self.assertEqual(top_before, top_after_on, "Row order must remain stable while toggling in TUI!")
+        drawio_on_node = next(n for n in tui.tree_nodes() if n.node_id == "mcp:drawio")
+        self.assertTrue(drawio_on_node.is_pending)
+        self.assertEqual(tui.pending_change_count(), 1)
+        self.assertTrue(_format_tree_left_line(drawio_on_node, "project", 60).startswith("*"))
+        hdr_pend, _, _, _, _ = tui.tree_node_header_and_preview(drawio_on_node)
+        self.assertIn("UNAPPLIED", hdr_pend[0])
+
+        # Toggling `mcp:drawio` back OFF normalizes back to inherited empty state (zero dirty leftovers!)
+        tui.toggle_tree_node()
+        self.assertFalse(tui.dirty)
+        self.assertEqual(tui.pending_change_count(), 0)
+        drawio_off_node = next(n for n in tui.tree_nodes() if n.node_id == "mcp:drawio")
+        self.assertFalse(drawio_off_node.is_pending)
+        self.assertEqual(drawio_off_node.source_label, "")
+
+        # Disabling a single child skill inside `acme-suite` transitions parent plugin to PARTIAL 1/2 and marks BOTH pending!
+        sk_idx = [n.node_id for n in tui.tree_nodes()].index("plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet")
         tui.tree_cursor = sk_idx
         tui.toggle_tree_node()
 
         nodes_after = tui.tree_nodes()
         pl_node = next(n for n in nodes_after if n.node_id == "plugin:acme-suite@acme-tools")
+        sk_after = next(n for n in nodes_after if n.node_id == "plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet")
+        root_pl = next(n for n in nodes_after if n.node_id == "root:plugins")
         self.assertEqual(pl_node.partial_summary, "1/2")
+        self.assertTrue(sk_after.is_pending)
+        self.assertEqual(sk_after.pending_label, "-> off")
+        self.assertTrue(_format_tree_left_line(sk_after, "project", 64).endswith("-> off"))
+        self.assertTrue(pl_node.is_pending)
+        self.assertTrue(root_pl.is_pending)
+        self.assertGreaterEqual(tui.pending_change_count(), 1)
 
         # Toggling `@personal` variant child under `rules.git` (after turning off corp plugins) switches variant directly!
         (proj / ".harnbay.toml").write_text("", encoding="utf-8")
@@ -197,10 +260,57 @@ priority = 20
         self.assertIn("mcp.github@personal  [ON]", hdr_pers[0])
         self.assertIn("registry: personal", "\n".join(hdr_pers))
         self.assertIn("#personal", "\n".join(hdr_pers))
-        # Inactive variant row right column must say `Off` (not registry name!), and marketplace row `{reg:core}`
-        self.assertEqual(corp_var_node.source_label, "Off")
-        mp_acme_node = next(n for n in nodes_v if n.node_id == "mp:acme-tools")
-        self.assertTrue(_format_tree_left_line(mp_acme_node, "project", 72).endswith("{reg:core}"))
+        # Inactive variant row right column is blank (no noisy "Off" or registry label!), while Studio marketplace row shows `{reg:core}`
+        self.assertEqual(corp_var_node.source_label, "")
+        self.assertTrue(pers_var_node.is_pending)
+        tui.save_and_apply()
+        self.assertEqual(tui.pending_change_count(), 0)
+        self.assertFalse(any(n.is_pending for n in tui.tree_nodes()))
+
+        tui.switch_mode("studio")
+        mp_acme_node = next(n for n in tui.tree_nodes() if n.node_id == "mp:acme-tools")
+        self.assertTrue(_format_tree_left_line(mp_acme_node, "studio", 72).endswith("{reg:core}"))
+        tui.switch_mode("project")
+
+        # Enabling a single skill without its parent plugin auto-expands the plugin and shows `1/2` partial badge
+        (proj / ".harnbay.toml").write_text('[skills]\n"acme-suite:time-sheet" = true\n', encoding="utf-8")
+        tui.reload_from_disk()
+        tui._tree_initialized = False
+        solo_nodes = tui.tree_nodes()
+        solo_pl = next(n for n in solo_nodes if n.node_id == "plugin:acme-suite@acme-tools")
+        self.assertEqual(solo_pl.partial_summary, "1/2")
+        self.assertTrue(solo_pl.expanded)
+        self.assertIn("plugin_skill:acme-suite@acme-tools:acme-suite:time-sheet", [n.node_id for n in solo_nodes])
+
+        # Verify `@marketplace` badge appears on Project Mode plugin rows with distinct marketplace color matching Preview!
+        pal = _UiPalette(
+            on=10,
+            partial=15,
+            title=20,
+            variant=21,
+            pending=30,
+            err=40,
+            native=50,
+            meta_key=60,
+            tag=70,
+            muted=80,
+            active_name=90,
+            mp_colors=(101, 102, 103, 104),
+            mp_index_map={nm: i for i, nm in enumerate(sorted(tui.catalog.marketplaces))},
+        )
+        pl_acme_node = next(n for n in tui.tree_nodes() if n.node_id == "plugin:acme-suite@acme-tools")
+        tree_segs = _build_tree_row_segments(pl_acme_node, "project", 72, pal)
+        mp_seg_attr = next(attr for txt, attr in tree_segs if "@acme-tools" in txt)
+        self.assertEqual(mp_seg_attr, pal.mp_attr("acme-tools", active=True))
+        self.assertNotEqual(pal.mp_attr("acme-tools", active=True), pal.mp_attr("community-mp", active=True))
+
+        hdr_pl, _, _, _, body_pl = tui.tree_node_header_and_preview(pl_acme_node)
+        hdr0_segs = _colorize_preview_header_line(hdr_pl[0], True, False, pal, set(tui.catalog.marketplaces))
+        hdr_mp_attr = next(attr for txt, attr in hdr0_segs if txt == "@acme-tools")
+        self.assertEqual(hdr_mp_attr, mp_seg_attr)
+        styled_body = _style_Wrapped_preview_body(body_pl, pal, set(tui.catalog.marketplaces))
+        flat_body_segs = [seg for row_s in styled_body for seg in row_s]
+        self.assertTrue(any(txt == "@acme-tools" and attr == mp_seg_attr for txt, attr in flat_body_segs))
 
         # Search query auto-expands collapsed subtrees to reveal deep skill match
         tui.set_all_tree_expanded(False)
@@ -410,13 +520,13 @@ priority = 20
         wrapped_emoji = wrap_lines_to_width(["🔒 MARKETPLACE (read-only content) 🌐 with multiple wide glyphs on one line"], 28)
         self.assertTrue(all(disp_cols(ln) <= 28 for ln in wrapped_emoji))
 
-        # 2. Marketplace `pick` filter reports `[1/2 picked]` and lists hidden plugins in preview!
+        # 2. Marketplace `include` / `pick` filter reports `[1/4 in registry]` and lists `not in registry` plugins!
         orig_core_cat = (self.reg_core / "catalog.toml").read_text(encoding="utf-8")
         mp_acme = self.home / "mps/acme-tools"
         (self.reg_core / "catalog.toml").write_text(
             orig_core_cat.replace(
                 f'acme-tools   = {{ path = "{mp_acme}", tags = ["corp"] }}',
-                f'acme-tools   = {{ path = "{mp_acme}", tags = ["corp"], pick = ["acme-suite"] }}',
+                f'acme-tools   = {{ path = "{mp_acme}", tags = ["corp"], include = ["acme-suite"] }}',
             ),
             encoding="utf-8",
         )
@@ -431,12 +541,31 @@ priority = 20
             tui = TuiModel(cat_picked, proj, ("agy", "codex"), Store(cat_picked), HistoryManager(self.home))
             tui.set_all_tree_expanded(True)
             nodes = tui.tree_nodes()
-            mp_node = next(n for n in nodes if n.node_id == "mp:acme-tools")
-            self.assertEqual(mp_node.subtitle, "[1/4 picked]")
+            # Project mode omits marketplace wrapper nodes for a clean tree
+            self.assertFalse(any(n.node_id == "mp:acme-tools" for n in nodes))
+
+            # Registry Studio groups plugins by marketplace AND provides an expandable `Available in marketplace` folder!
+            tui.switch_mode("studio")
+            studio_default_nodes = tui.tree_nodes()
+            mp_node = next(n for n in studio_default_nodes if n.node_id == "mp:acme-tools")
+            self.assertEqual(mp_node.subtitle, "[1/4 in registry]")
             self.assertIn(
-                "Not picked  : acme-triage, github-corp, tracker-toolkit (3 hidden by pick)",
+                "Not in reg  : acme-triage, github-corp, tracker-toolkit (3 not in registry)",
                 mp_node.preview_body,
             )
+            unp_grp = next(n for n in studio_default_nodes if n.node_id == "unpicked_group:acme-tools")
+            self.assertEqual(unp_grp.title, "Available in marketplace")
+            self.assertIn("3 not in registry", unp_grp.subtitle)
+            # Expanding `Available in marketplace` in Studio reveals all uncataloged plugins & SKILL.md previews without needing `[a]`!
+            tui.set_all_tree_expanded(True)
+            studio_exp_nodes = tui.tree_nodes()
+            studio_unp_triage = next(
+                n for n in studio_exp_nodes if n.node_id == "unpicked_plugin:acme-triage@acme-tools"
+            )
+            self.assertEqual(studio_unp_triage.parent_id, "unpicked_group:acme-tools")
+            self.assertEqual(studio_unp_triage.depth, 3)
+
+            tui.switch_mode("project")
 
             # Every rendered tree line in both narrow (46c) and wide (84c) widths fits exact column budget
             for w_test in (46, 84):
@@ -444,7 +573,7 @@ priority = 20
                     line = _pad_cols(_format_tree_left_line(node, "project", w_test), w_test)
                     self.assertEqual(disp_cols(line), w_test)
 
-            # 2b. Toggle `[a]` (`toggle_show_unpicked_plugins`) reveals all unpicked plugins & their skills in tree!
+            # 2b. Toggle `[a]` (`toggle_show_unpicked_plugins`) also reveals all unpicked plugins & their skills in Project tree!
             self.assertFalse(any(n.node_id == "unpicked_plugin:acme-triage@acme-tools" for n in nodes))
             self.assertTrue(tui.toggle_show_unpicked_plugins())
             tui.set_all_tree_expanded(True)
@@ -453,16 +582,48 @@ priority = 20
             unpicked_sk = next(
                 n for n in nodes_all if n.node_id == "unpicked_skill:acme-triage@acme-tools:incident-investigation"
             )
-            self.assertIn("not in pick", unpicked_pl.subtitle)
+            self.assertIn("not in registry", unpicked_pl.subtitle)
+            rendered_unp = _format_tree_left_line(unpicked_pl, "project", 68)
+            self.assertIn("@acme-tools", rendered_unp)
+            self.assertIn("not in registry", rendered_unp)
+            self.assertNotIn("[skip]", rendered_unp)
             self.assertIn("incident-investigation", unpicked_sk.preview_body)
             for node in nodes_all:
                 self.assertEqual(disp_cols(_pad_cols(_format_tree_left_line(node, "project", 52), 52)), 52)
 
-            # 2c. `[i]` in Studio (`studio_toggle_plugin_in_pick`) & `hb registry pick` add/remove plugins in `pick`!
+            # 2c. Pressing `Space` (`toggle_tree_node`) directly on a `not in registry` plugin in Project TUI
+            # automatically adds it to the registry AND enables it in the project draft, then `save_and_apply()` stages Store & project!
+            triage_idx = [n.node_id for n in nodes_all].index("unpicked_plugin:acme-triage@acme-tools")
+            tui.tree_cursor = triage_idx
+            tui.toggle_tree_node()
+            self.assertIn("acme-triage", tui.catalog.plugins_by_name)
+            self.assertTrue(tui.profile.plugins["acme-triage"].enabled)
+            cur_after_space = tui.selected_tree_node()
+            self.assertIsNotNone(cur_after_space)
+            self.assertEqual(cur_after_space.node_id, "plugin:acme-triage@acme-tools")  # type: ignore[union-attr]
+            self.assertTrue(cur_after_space.is_pending)  # type: ignore[union-attr]
+            tui.save_and_apply()
+            self.assertTrue((self.home / ".harnbay/store/agy-plugins/acme-triage/skills/incident-investigation/SKILL.md").is_file())
+            self.assertTrue((proj / ".agents/plugins.json").is_file())
+
+            # Clean `proj/.harnbay.toml` and remove `acme-triage` via `hb registry include` CLI alias, then re-add via `[i]` in Studio!
+            (proj / ".harnbay.toml").unlink(missing_ok=True)
+            rc_pk0, _, err_pk0 = self._run("registry", "include", "acme-tools", "~acme-triage", "--json")
+            self.assertEqual(rc_pk0, 0, err_pk0)
+            tui.reload_from_disk(reload_catalog=True)
+
+            # `[i]` in Studio (`studio_toggle_plugin_in_pick`) works directly on plugins inside `Available in marketplace`!
+            tui.toggle_show_unpicked_plugins()  # turn AllMP off so Studio uses `unpicked_group:acme-tools`
             tui.switch_mode("studio")
-            _, new_pick = tui.studio_toggle_plugin_in_pick(unpicked_pl)
+            tui.set_all_tree_expanded(True)
+            grouped_unp_pl = next(
+                n for n in tui.tree_nodes() if n.node_id == "unpicked_plugin:acme-triage@acme-tools"
+            )
+            _, new_pick = tui.studio_toggle_plugin_in_pick(grouped_unp_pl)
             self.assertEqual(new_pick, ("acme-suite", "acme-triage"))
             self.assertIn("acme-triage", tui.catalog.plugins_by_name)
+            # And `include = [...]` key name in `catalog.toml` was preserved!
+            self.assertIn("include = ", (self.reg_core / "catalog.toml").read_text(encoding="utf-8"))
 
             rc_pk, pk_out, err_pk = self._run("registry", "pick", "acme-tools", "~acme-triage", "--json")
             self.assertEqual(rc_pk, 0, err_pk)
@@ -491,6 +652,46 @@ priority = 20
             self.assertEqual(tui.cycle_layout_mode(), "tree")
             self.assertEqual(tui.effective_layout(140, 40), "tree")
             self.assertAlmostEqual(tui.adjust_split_ratio(0.05), 0.53)
+
+            # 4. Non-Latin (Russian / Ukrainian / Belarusian) keyboard layout hotkeys map to physical QWERTY keys!
+            expected_pairs = (
+                ("\u043e", "j"),  # down
+                ("\u043b", "k"),  # up
+                ("\u0440", "h"),  # collapse / left
+                ("\u0434", "l"),  # expand / right
+                ("\u0445", "["),  # prev layer / registry
+                ("\u044a", "]"),  # next layer / registry
+                ("\u0444", "a"),  # All MP
+                ("\u0448", "i"),  # +/–Registry
+                ("\u043f", "g"),  # Project <-> Studio
+                ("\u0437", "p"),  # Apply
+                ("\u0417", "P"),  # Apply (Shift)
+                ("\u0439", "q"),  # Quit
+                ("\u0419", "Q"),  # Quit (Shift)
+                ("\u044f", "z"),  # Collapse
+                ("\u042f", "Z"),  # Expand all
+                ("\u043c", "v"),  # Diff
+                ("\u044b", "s"),  # Diagram / Save
+                ("\u042b", "S"),  # Diagram (Shift)
+                ("\u044c", "m"),  # Move
+                ("\u043a", "r"),  # Inherit / Restore
+                ("\u0432", "d"),  # Deps / Don't save
+                ("\u0430", "f"),  # Filter
+                ("\u0449", "o"),  # Open in editor
+                ("\u0443", "e"),  # Edit TOML snippet
+                ("\u0442", "n"),  # New native item
+                ("\u0435", "t"),  # Tags
+                ("\u0415", "T"),  # Drivers
+                ("\u0447", "x"),  # Delete
+                ("\u0433", "u"),  # Undo
+                ("\u0420", "H"),  # History
+                ("\u0411", "<"),  # Split narrower
+                ("\u042e", ">"),  # Split wider
+                ("j", "j"),       # ASCII unchanged
+                (259, 259),       # curses int keycode unchanged
+            )
+            for raw_k, want_k in expected_pairs:
+                self.assertEqual(normalize_hotkey(raw_k), want_k)
         finally:
             (self.reg_core / "catalog.toml").write_text(orig_core_cat, encoding="utf-8")
 

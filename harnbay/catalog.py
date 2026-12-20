@@ -1632,7 +1632,11 @@ def load_catalog(
             validate_name(mp_name, "marketplace")
             if not isinstance(mp_cfg, dict):
                 raise ConfigError(f"[sources.marketplaces.{mp_name}] must be a table.")
-            reject_unknown_keys(mp_cfg, {"path", "git", "pick", "tags", "optional"}, f"sources.marketplaces.{mp_name}")
+            reject_unknown_keys(
+                mp_cfg,
+                {"path", "git", "pick", "include", "plugins", "tags", "optional"},
+                f"sources.marketplaces.{mp_name}",
+            )
             has_path = "path" in mp_cfg
             has_git = "git" in mp_cfg
             if not has_path and not has_git:
@@ -1640,7 +1644,12 @@ def load_catalog(
             if "optional" in mp_cfg and not isinstance(mp_cfg["optional"], bool):
                 raise ConfigError(f"Key 'optional' in sources.marketplaces.{mp_name} must be a boolean.")
             is_optional = bool(mp_cfg.get("optional", False))
-            pick = expect_str_list(mp_cfg, "pick")
+            filter_keys = [fk for fk in ("pick", "include", "plugins") if fk in mp_cfg]
+            if len(filter_keys) > 1:
+                raise ConfigError(
+                    f"Marketplace {mp_name!r} specifies multiple plugin filter keys ({', '.join(filter_keys)}); use one."
+                )
+            pick = expect_str_list(mp_cfg, filter_keys[0]) if filter_keys else ()
             mp_tags = expect_tags(mp_cfg, "tags", f"sources.marketplaces.{mp_name}")
             git_url = normalize_git_url(str(mp_cfg["git"])) if has_git else None
             prev_mp = marketplaces.get(mp_name)

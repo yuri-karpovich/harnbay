@@ -689,6 +689,7 @@ def update_marketplace_pick_in_registry(
         raise ConfigError(f"Marketplace {mp_name!r} is not declared in {reg.catalog_path}.")
 
     mp_cfg: dict[str, Any] = dict(mp_tbl[mp_name])
+    filter_key = next((fk for fk in ("include", "plugins", "pick") if fk in mp_cfg), "pick")
     current_active = (
         list(mp_src.pick)
         if mp_src.pick
@@ -697,7 +698,8 @@ def update_marketplace_pick_in_registry(
     tokens = [t.strip() for t in pick_specs if t.strip()]
 
     if not tokens or (len(tokens) == 1 and tokens[0].lower() in ("all", "*")):
-        mp_cfg.pop("pick", None)
+        for fk in ("pick", "include", "plugins"):
+            mp_cfg.pop(fk, None)
         final_pick: tuple[str, ...] = ()
     elif all(t.startswith(("+", "-", "~")) for t in tokens):
         working = list(current_active)
@@ -711,12 +713,15 @@ def update_marketplace_pick_in_registry(
                     refs = find_project_toml_references(toml_dirs, "plugins", pname)
                     if refs:
                         raise OwnershipConflictError(
-                            f"Cannot remove {pname!r} from pick while referenced in {refs[0]}; disable it there first."
+                            f"Cannot remove {pname!r} from registry while enabled in {refs[0]}; disable it there first."
                         )
                 working = [x for x in working if x != pname]
         if not working:
-            raise ConfigError("Marketplace `pick` cannot be empty; use 'all' to expose all local plugins.")
-        mp_cfg["pick"] = working
+            raise ConfigError("Marketplace plugin list cannot be empty; use 'all' to include all local plugins.")
+        for fk in ("pick", "include", "plugins"):
+            if fk != filter_key:
+                mp_cfg.pop(fk, None)
+        mp_cfg[filter_key] = working
         final_pick = tuple(working)
     else:
         explicit = list(dict.fromkeys(validate_name(t, "plugin") for t in tokens))
@@ -726,9 +731,12 @@ def update_marketplace_pick_in_registry(
                 refs = find_project_toml_references(toml_dirs, "plugins", r_pl)
                 if refs:
                     raise OwnershipConflictError(
-                        f"Cannot remove {r_pl!r} from pick while referenced in {refs[0]}; disable it there first."
+                        f"Cannot remove {r_pl!r} from registry while enabled in {refs[0]}; disable it there first."
                     )
-        mp_cfg["pick"] = explicit
+        for fk in ("pick", "include", "plugins"):
+            if fk != filter_key:
+                mp_cfg.pop(fk, None)
+        mp_cfg[filter_key] = explicit
         final_pick = tuple(explicit)
 
     rendered_inline = _render_toml_inline_value(mp_cfg)

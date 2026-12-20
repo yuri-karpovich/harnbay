@@ -847,6 +847,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "new-rule",
             "tag",
             "targets",
+            "include",
             "pick",
             "mv",
             "rm",
@@ -1609,7 +1610,7 @@ def run_cli(
                     )
                 return 0
 
-            if reg_act == "pick":
+            if reg_act in ("pick", "include"):
                 mp_target = getattr(ns, "target", None)
                 if not mp_target:
                     raise ConfigError(
