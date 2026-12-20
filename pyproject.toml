@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harnbay"
-version = "0.4.1"
+version = "0.4.2"
 description = "Per-directory MCP, plugin, skill, and rule manager for AI coding agents (Claude Code, Codex, Antigravity)."
 readme = "README.md"
 license = { text = "MIT" }

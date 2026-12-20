@@ -64,41 +64,45 @@ FILTERS: tuple[str, ...] = ("All", "Enabled", "Available", "Local")
 
 PROJECT_HELP_LINES = [
     "── PROJECT TUI (per-directory .harnbay.toml layers) ──",
+    "(All letter shortcuts are case-insensitive and work in any keyboard layout)",
+    "",
     "↑ / ↓ (j / k)    Move cursor in hierarchy tree",
     "→ / ← (l / h)    Expand node / collapse node (or jump to parent)",
-    "z / Z            Collapse plugins & variants / expand entire tree",
-    "1 / 2 / 3 / 4    Jump to Plugins / MCP Servers / Rules / Standalone Skills",
+    "z                Toggle folding / expanding all plugin & variant subtrees",
+    "1 / 2 / 3 / 4    Jump to Plugins / Standalone MCP / Rules / Standalone Skills",
     f"[ / ]            Switch active {CONFIG_FILENAME} layer along folder hierarchy",
     "Space            Toggle on/off (on `not in registry` plugin: adds to registry & enables here!)",
     "m                Move local key up to a parent layer or push down to child projects",
     "r                Remove local key in active layer and inherit",
-    "+ / -            Explicitly pin true / false in active layer",
+    "= / - (+ / -)    Explicitly pin true / false in active layer",
     "/                Search tree by name, @variant, or #tag (auto-expands matches)",
     "f                Cycle filter: All / Enabled / Available / Local",
     "a                Toggle showing marketplace plugins that are not in your registry yet",
     "i                Add / remove selected marketplace plugin in your registry",
+    "c                Configure supported client drivers (agy, codex, claude) for a plugin or skill",
     "d                Auto-add unambiguous required dependencies [deps]",
     "",
     "g                Switch to REGISTRY STUDIO (browse & edit native registry items)",
-    "Tab / < / >      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
-    "J / K (PgDn/Up)  Scroll file preview down / up",
-    "o                Open native registry file (✎) in $VISUAL/$EDITOR (🔒 marketplace items are read-only)",
+    "Tab / , / .      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
+    "Ctrl+D / Ctrl+U  Scroll file preview down / up (also PgDn / PgUp)",
+    "o                Open native registry file (✎) in $VISUAL/$EDITOR (marketplace items are read-only)",
     "Enter            Expand/collapse group, or open full-screen content preview on leaf",
-    f"S                Show live ASCII architecture & routing diagram ({CLI_NAME} status)",
+    f"s                Show live ASCII architecture & routing diagram ({CLI_NAME} status)",
     f"v                Preview pending {CONFIG_FILENAME} & client file diffs ({CLI_NAME} diff)",
-    "H / u            Browse write history / Undo last committed operation",
-    f"P                Save modified {CONFIG_FILENAME} file(s) and apply to clients ({CLI_NAME} up)",
-    "Q                Quit (prompts Save / Save & Apply / Don't Save if modified)",
+    "b / u            Browse write history (backups) / Undo last committed operation",
+    f"p                Save modified {CONFIG_FILENAME} file(s) and apply to clients ({CLI_NAME} up)",
+    "q                Quit (prompts Save / Save & Apply / Don't Save if modified)",
 ]
 
 STUDIO_HELP_LINES = [
     "── REGISTRY STUDIO (native rules, MCP bindings & registry catalogs) ──",
-    "✎ = Native registry item (editable)   🔒 = External marketplace item (read-only content)",
+    "✎ = Native registry item (editable)   ◈ = External marketplace item (read-only content)",
+    "(All letter shortcuts are case-insensitive and work in any keyboard layout)",
     "",
     "↑ / ↓ (j / k)    Move cursor in hierarchy tree",
     "→ / ← (l / h)    Expand node / collapse node (or jump to parent)",
     "Space / Enter    Expand or collapse tree branch (full-screen preview on leaf)",
-    "z / Z            Collapse plugins & variants / expand entire tree",
+    "z                Toggle folding / expanding entire tree",
     "1 / 2 / 3 / 4    Jump to Plugins / MCP Servers / Rules / Registry Config",
     "[ / ]            Filter by registry: ALL (merged) / core / work / personal ...",
     "a                Toggle showing marketplace plugins that are not in your registry yet",
@@ -108,14 +112,16 @@ STUDIO_HELP_LINES = [
     "o                Open native file or catalog.toml +line in $VISUAL/$EDITOR (validated on exit)",
     "e                Edit isolated TOML block for selected native MCP or rule in $EDITOR",
     "n                Create new native Rule (or @variant) or MCP in registry",
-    "t                Edit #tags (native item tags or [tags.*] override for 🔒 plugins/skills)",
-    "T                Restrict client drivers (agy, codex, claude) for a skill or plugin ([compat.*_targets])",
+    "t                Edit #tags (native item tags or [tags.*] override for plugins/skills)",
+    "c                Configure supported client drivers (agy, codex, claude) for a skill or plugin",
     "m                Move native Rule or MCP (with files) to another registry",
     "x                Delete native Rule or MCP (checks active project .harnbay.toml files first)",
-    f"P                Rebuild Store, refresh catalog.index.json & sync projects ({CLI_NAME} build + up --all)",
-    "Tab / < / >      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
+    "b / u            Browse write history (backups) / Undo last committed operation",
+    f"p                Rebuild Store, refresh catalog.index.json & sync projects ({CLI_NAME} build + up --all)",
+    "Tab / , / .      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
+    "Ctrl+D / Ctrl+U  Scroll file preview down / up (also PgDn / PgUp)",
     "g                Switch back to PROJECT TUI",
-    "Q                Quit",
+    "q                Quit",
 ]
 
 
@@ -143,26 +149,29 @@ LAYOUT_LABELS: dict[str, str] = {
 # Physical QWERTY hotkey map for non-Latin Cyrillic keyboard layouts (Russian Mac/PC, Ukrainian, Belarusian).
 # Encoded with \uXXXX escapes so source files remain 100% pure ASCII.
 _QWERTY_CHARS = (
-    "qwertyuiop[]asdfghjklzxcvbnm"
+    "qwertyuiop[]asdfghjklzxcvbnm,."
     "QWERTYUIOP{}ASDFGHJKLZXCVBNM<>"
     "sS]}oO"
 )
 _CYRILLIC_LAYOUT_CHARS = (
     "\u0439\u0446\u0443\u043a\u0435\u043d\u0433\u0448\u0449\u0437\u0445\u044a"
     "\u0444\u044b\u0432\u0430\u043f\u0440\u043e\u043b\u0434"
-    "\u044f\u0447\u0441\u043c\u0438\u0442\u044c"
+    "\u044f\u0447\u0441\u043c\u0438\u0442\u044c\u0431\u044e"
     "\u0419\u0426\u0423\u041a\u0415\u041d\u0413\u0428\u0429\u0417\u0425\u042a"
     "\u0424\u042b\u0412\u0410\u041f\u0420\u041e\u041b\u0414"
     "\u042f\u0427\u0421\u041c\u0418\u0422\u042c\u0411\u042e"
     "\u0456\u0406\u0457\u0407\u045e\u040e"
 )
 _HOTKEY_LAYOUT_MAP: dict[int, int] = str.maketrans(_CYRILLIC_LAYOUT_CHARS, _QWERTY_CHARS)
+_HOTKEY_SHIFT_NORM: dict[int, int] = str.maketrans({"{": "[", "}": "]"})
 
 
 def normalize_hotkey(key: Any) -> Any:
-    """Translate single-key shortcuts from non-Latin keyboard layouts to their physical QWERTY key."""
-    if isinstance(key, str) and key and not key.isascii():
-        return key.translate(_HOTKEY_LAYOUT_MAP)
+    """Normalize single-key shortcuts across non-Latin keyboard layouts and Shift/Caps Lock."""
+    if isinstance(key, str) and key:
+        mapped = key.translate(_HOTKEY_LAYOUT_MAP) if not key.isascii() else key
+        mapped = mapped.translate(_HOTKEY_SHIFT_NORM)
+        return mapped.lower() if (len(mapped) == 1 and mapped.isalpha()) else mapped
     return key
 
 
@@ -1046,6 +1055,14 @@ class TuiModel:
                     self.expanded_ids.add(n.node_id)
         self.status_message = "Expanded entire hierarchy tree."
 
+    def toggle_all_tree_expanded(self) -> bool:
+        has_sub_expanded = any(not nid.startswith(("root:", "mp:")) for nid in self.expanded_ids)
+        if has_sub_expanded:
+            self.set_all_tree_expanded(False)
+            return False
+        self.set_all_tree_expanded(True)
+        return True
+
     def jump_to_tree_root(self, idx_1based: int) -> None:
         target_ids = ("root:plugins", "root:mcp", "root:rules", "root:config" if self.mode == "studio" else "root:skills")
         if not (1 <= idx_1based <= len(target_ids)):
@@ -1084,7 +1101,7 @@ class TuiModel:
                     self.tree_cursor = idx
                     break
             self.status_message = (
-                f"✓ Added {pl_name!r} to registry {reg.name!r} & enabled in draft (press [P] Apply)"
+                f"✓ Added {pl_name!r} to registry {reg.name!r} & enabled in draft (press [p] Apply)"
             )
             return
         if self.mode == "project" and node.kind == "external_plugin":
@@ -1255,7 +1272,7 @@ class TuiModel:
             loc = "inherit" if loc_v is None else repr(loc_v)
             shown_tags = item.tags or target.tags
 
-        pend_badge = "  [★ UNAPPLIED — press P to Apply]" if target.is_pending else ""
+        pend_badge = "  [★ UNAPPLIED — press p to Apply]" if target.is_pending else ""
         hdr = [
             f"{title_key}  [{eff}]  ({'✎ native' if target.is_native else 'marketplace'}){pend_badge}",
             f"In {self.layer_display_title(self.active_dir)}: {loc}",
@@ -1399,7 +1416,7 @@ class TuiModel:
         self.reload_from_disk(reload_catalog=True, keep_drafts=True)
         self.studio_needs_rebuild = True
         disp_p = ", ".join(updated_pick) if updated_pick else "ALL local plugins"
-        self.status_message = f"✓ Registry {reg.name!r} plugins for {mp_name!r} -> {disp_p} (press [P] Apply to sync Store)"
+        self.status_message = f"✓ Registry {reg.name!r} plugins for {mp_name!r} -> {disp_p} (press [p] Apply to sync Store)"
         return reg, updated_pick
 
     def studio_toggle_plugin_in_pick(self, node: TreeNode | None = None) -> tuple[RegistrySpec, tuple[str, ...]]:
@@ -1434,7 +1451,7 @@ class TuiModel:
                     self.tree_cursor = idx
                     if cand.node_id == want_nid:
                         break
-            self.status_message = f"✓ Added {pl_name!r} to registry {reg.name!r} (press [P] Apply to sync Store)"
+            self.status_message = f"✓ Added {pl_name!r} to registry {reg.name!r} (press [p] Apply to sync Store)"
             return reg, updated_pick
         if target.kind in ("plugin", "plugin_skill", "plugin_mcp") and target.key:
             pl_name = target.key.split(":", 1)[0] if target.kind != "plugin" else target.key
@@ -1870,7 +1887,7 @@ class TuiModel:
             lines.append("")
 
         if self.active_dir == self.catalog.home_dir and not d_files:
-            lines.append("Current layer is global root `~`. Press [P] to rebuild Store & global client configs.")
+            lines.append("Current layer is global root `~`. Press [p] to rebuild Store & global client configs.")
             return lines
 
         preview_targets = self._affected_projects_for_apply(d_files)
@@ -2440,7 +2457,7 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
 
 
 _INLINE_TOKEN_RE = re.compile(
-    r"(\[★ UNAPPLIED — press P to Apply\]"
+    r"(\[★ UNAPPLIED — press [pP] to Apply\]"
     r"|\[ON(?:\s+\(@[A-Za-z0-9_.-]+\))?\]"
     r"|\[PARTIAL[^\]]*\]"
     r"|\[OFF[^\]]*\]"
@@ -2794,7 +2811,7 @@ def run_curses_tui(model: TuiModel) -> int:
             if after_bytes != before_bytes:
                 model.studio_needs_rebuild = True
                 model.status_message = (
-                    f"✓ Updated {short_home_path(target_file, model.catalog.home_dir)} (press [P] to rebuild Store & sync projects)"
+                    f"✓ Updated {short_home_path(target_file, model.catalog.home_dir)} (press [p] to rebuild Store & sync projects)"
                 )
             else:
                 model.status_message = f"Closed {short_home_path(target_file, model.catalog.home_dir)} (unchanged)"
@@ -2840,7 +2857,7 @@ def run_curses_tui(model: TuiModel) -> int:
                             cat_fp.write_text(candidate_full, encoding="utf-8")
                             model.reload_from_disk(reload_catalog=True, keep_drafts=True)
                             model.studio_needs_rebuild = True
-                            model.status_message = f"✓ Updated block in {cat_fp.name} (press [P] to rebuild & sync)"
+                            model.status_message = f"✓ Updated block in {cat_fp.name} (press [p] to rebuild & sync)"
                         else:
                             model.status_message = "Snippet unchanged."
                         return
@@ -2902,10 +2919,10 @@ def run_curses_tui(model: TuiModel) -> int:
                 ed_short = " · [o]" if is_ed else " · ro"
                 div_core = _pick_fitting(
                     pane_w,
-                    f"── Preview ({pos_full}) · [J/K] scroll · [Tab] layout{ed_full} ",
-                    f"── Preview ({pos_full}) · [J/K] scroll{ed_full} ",
-                    f"── Preview ({pos_short}) · [J/K]{ed_short} ",
-                    f"── {pos_short} [J/K] ",
+                    f"── Preview ({pos_full}) · [^D/^U] scroll · [Tab] layout{ed_full} ",
+                    f"── Preview ({pos_full}) · [^D/^U] scroll{ed_full} ",
+                    f"── Preview ({pos_short}) · [^D/^U]{ed_short} ",
+                    f"── {pos_short} [^D/^U] ",
                 )
                 div = div_core + ("─" * max(0, pane_w - disp_cols(div_core)))
                 _draw_segments(stdscr, y_cur, rx, [(div, c_dim)], pane_w, pad=True)
@@ -3001,9 +3018,9 @@ def run_curses_tui(model: TuiModel) -> int:
                     )
                     pend_cnt = model.pending_change_count()
                     if pend_cnt:
-                        pend_suffix = f" · ★ {pend_cnt} unapplied ([P] Apply)"
+                        pend_suffix = f" · ★ {pend_cnt} unapplied ([p] Apply)"
                     elif model.studio_needs_rebuild:
-                        pend_suffix = " · ★ Store sync pending ([P] Apply)"
+                        pend_suffix = " · ★ Store sync pending ([p] Apply)"
                     else:
                         pend_suffix = ""
                     row1_txt = _pick_fitting(
@@ -3048,8 +3065,8 @@ def run_curses_tui(model: TuiModel) -> int:
                     _safe_addstr(stdscr, 0, w - disp_cols(reg_hint) - 2, reg_hint, c_dim)
 
                 def_w = model.catalog.default_write_registry(act_reg)
-                reb_full = " · ⚠ REBUILD PENDING ([P] Apply)" if model.studio_needs_rebuild else ""
-                reb_short = " · ⚠ [P] Rebuild" if model.studio_needs_rebuild else ""
+                reb_full = " · ⚠ REBUILD PENDING ([p] Apply)" if model.studio_needs_rebuild else ""
+                reb_short = " · ⚠ [p] Rebuild" if model.studio_needs_rebuild else ""
                 sub_banner = _pick_fitting(
                     max(1, w - 2),
                     f"✎ Native (Rules, MCP, Policy) = editable in $EDITOR   │   ◈ Marketplaces (Plugins, Skills) = read-only   │   Write target: {def_w.name}{reb_full}",
@@ -3076,15 +3093,15 @@ def run_curses_tui(model: TuiModel) -> int:
             if is_studio:
                 jump_txt = _pick_fitting(
                     jump_avail,
-                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config  ·  [a] All MP  [z/Z] Fold  [Tab] {lay_tag}",
-                    f"[1] Plugins [2] MCP [3] Rules [4] Config · [a] AllMP · [Tab] {lay_tag}",
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config  ·  [a] All MP  [z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules [4] Config · [a] AllMP · [z] Fold · [Tab] {lay_tag}",
                     f"[1..4] Jump · [a] AllMP · [Tab] {lay_tag}",
                 )
             else:
                 jump_txt = _pick_fitting(
                     jump_avail,
-                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z/Z] Fold  [Tab] {lay_tag}",
-                    f"[1] Plugins [2] MCP [3] Rules · [a] AllMP · [Tab] {lay_tag}",
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules · [a] AllMP · [z] Fold · [Tab] {lay_tag}",
                     f"[1..3] Jump · [a] AllMP · [Tab] {lay_tag}",
                 )
             _safe_addstr(stdscr, 3, 1, jump_txt, c_dim)
@@ -3274,25 +3291,25 @@ def run_curses_tui(model: TuiModel) -> int:
             if is_studio:
                 footer_keys = _pick_fitting(
                     max(20, w - 2),
-                    "[o] Edit  [e] TOML  [n] New  [i] +/–Reg  [t] Tags  [T] Drivers  [m/x] Mv/Del  [[/]] Reg  [P] Rebuild  [g] Project  [?] Help  [Q] Quit",
-                    "[o/e] Edit [n] New [i] +/–Reg [t/T] Meta [m/x] Mv/Del [P] Rebuild [g] Proj [?] Help [Q] Quit",
-                    "[o] Edit [n] New [i] +/–Reg [P] Rebuild [g] Proj [?] Help [Q] Quit",
+                    "[o] Edit  [e] TOML  [n] New  [i] +/–Reg  [t] Tags  [c] Drivers  [m/x] Mv/Del  [[/]] Reg  [p] Rebuild  [g] Project  [?] Help  [q] Quit",
+                    "[o/e] Edit [n] New [i] +/–Reg [t] Tags [c] Drv [m/x] Mv/Del [p] Rebuild [g] Proj [?] Help [q] Quit",
+                    "[o] Edit [n] New [i] +/–Reg [c] Drv [p] Rebuild [g] Proj [?] Help [q] Quit",
                 )
             else:
                 cur_sel_f = model.selected_tree_node()
                 if cur_sel_f and cur_sel_f.kind in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp"):
                     footer_keys = _pick_fitting(
                         max(20, w - 2),
-                        "[Space] +Registry & Enable  [i] +Registry Only  [a] Hide Not-in-Reg  [P] Apply  [g] Studio  [?] Help  [Q] Quit",
-                        "[Space] +Reg & Enable [i] +Registry [a] Hide [P] Apply [g] Studio [?] Help [Q] Quit",
-                        "[Space] +Reg&On [i] +Reg [P] Apply [g] Studio [Q] Quit",
+                        "[Space] +Registry & Enable  [i] +Registry Only  [a] Hide Not-in-Reg  [p] Apply  [g] Studio  [?] Help  [q] Quit",
+                        "[Space] +Reg & Enable [i] +Registry [a] Hide [p] Apply [g] Studio [?] Help [q] Quit",
+                        "[Space] +Reg&On [i] +Reg [p] Apply [g] Studio [q] Quit",
                     )
                 else:
                     footer_keys = _pick_fitting(
                         max(20, w - 2),
-                        "[Space] Toggle  [→/←] Tree  [m] Move  [[/]] Layer  [a] All MP  [S] Diagram  [v] Diff  [P] Apply  [g] Studio  [?] Help  [Q] Quit",
-                        "[Space] Toggle [m] Move [[/]] Layer [a] AllMP [S] Diag [v] Diff [P] Apply [g] Studio [?] Help [Q] Quit",
-                        "[Space] Toggle [m] Move [[/]] Layer [P] Apply [g] Studio [?] Help [Q] Quit",
+                        "[Space] Toggle  [→/←] Tree  [m] Move  [[/]] Layer  [c] Drivers  [a] All MP  [s] Diagram  [v] Diff  [p] Apply  [g] Studio  [?] Help  [q] Quit",
+                        "[Space] Toggle [m] Move [[/]] Layer [c] Drv [a] AllMP [s/v] Info [p] Apply [g] Studio [?] Help [q] Quit",
+                        "[Space] Toggle [m] Move [[/]] Layer [p] Apply [g] Studio [?] Help [q] Quit",
                     )
             _safe_addstr(stdscr, h - 1, 1, footer_keys, c_dim)
             stdscr.refresh()
@@ -3462,7 +3479,7 @@ def run_curses_tui(model: TuiModel) -> int:
 
             # 4. History browser mode
             if history_mode:
-                if key in ("\x1b", "q", "Q", "h", "H"):
+                if key in ("\x1b", "q", "b", "h"):
                     history_mode = False
                 elif key in (curses.KEY_UP, "k"):
                     history_cursor = max(0, history_cursor - 1)
@@ -3483,7 +3500,7 @@ def run_curses_tui(model: TuiModel) -> int:
                     modal_wrap = True
                     modal_scroll = 0
                     history_mode = False
-                elif key in ("r", "R") and history_entries:
+                elif key == "r" and history_entries:
                     ent = history_entries[history_cursor]
                     try:
                         model.restore_entry(ent["id"])
@@ -3495,16 +3512,16 @@ def run_curses_tui(model: TuiModel) -> int:
 
             # 5. Full-screen modal viewer
             if modal_title is not None:
-                if key in ("\x1b", "q", "Q", "s", "S", "v", "?"):
+                if key in ("\x1b", "q", "s", "v", "?"):
                     modal_title = None
                     modal_hscroll = 0
                 elif key in (curses.KEY_UP, "k"):
                     modal_scroll = max(0, modal_scroll - 1)
                 elif key in (curses.KEY_DOWN, "j"):
                     modal_scroll += 1
-                elif key == curses.KEY_PPAGE:
+                elif key in (curses.KEY_PPAGE, "\x15"):
                     modal_scroll = max(0, modal_scroll - max(1, body_h - 4))
-                elif key == curses.KEY_NPAGE:
+                elif key in (curses.KEY_NPAGE, "\x04"):
                     modal_scroll += max(1, body_h - 4)
                 elif not modal_wrap and key in (curses.KEY_RIGHT, "l"):
                     modal_hscroll += 8
@@ -3514,7 +3531,7 @@ def run_curses_tui(model: TuiModel) -> int:
 
             # 6. Main Tree Navigation & Mode Actions
             try:
-                if key in ("q", "Q"):
+                if key == "q":
                     if model.dirty:
                         quit_prompt = True
                     else:
@@ -3526,13 +3543,13 @@ def run_curses_tui(model: TuiModel) -> int:
                         model.status_message = "Cleared search filter."
                 elif key == "g":
                     model.switch_mode()
-                elif key in ("a", "A"):
+                elif key == "a":
                     model.toggle_show_unpicked_plugins()
                 elif key == "\t":
                     model.cycle_layout_mode()
-                elif key == "<":
+                elif key in (",", "<"):
                     model.adjust_split_ratio(-0.05)
-                elif key == ">":
+                elif key in (".", ">"):
                     model.adjust_split_ratio(0.05)
                 elif key in (curses.KEY_UP, "k"):
                     model.move_tree_cursor(-1)
@@ -3543,14 +3560,12 @@ def run_curses_tui(model: TuiModel) -> int:
                 elif key in (curses.KEY_LEFT, "h"):
                     model.expand_collapse_tree_node(False)
                 elif key == "z":
-                    model.set_all_tree_expanded(False)
-                elif key == "Z":
-                    model.set_all_tree_expanded(True)
+                    model.toggle_all_tree_expanded()
                 elif key in ("1", "2", "3", "4"):
                     model.jump_to_tree_root(int(key))
-                elif key == "J" or key == curses.KEY_NPAGE:
+                elif key in ("\x04", curses.KEY_NPAGE):
                     model.preview_scroll += 5
-                elif key == "K" or key == curses.KEY_PPAGE:
+                elif key in ("\x15", curses.KEY_PPAGE):
                     model.preview_scroll = max(0, model.preview_scroll - 5)
                 elif key == "[":
                     model.switch_layer(-1)
@@ -3578,9 +3593,16 @@ def run_curses_tui(model: TuiModel) -> int:
                 elif key == "o":
                     fp, ln = model.studio_check_editable()
                     _open_validated_file_in_editor(fp, ln)
-                elif key in ("P", "p"):
+                elif key == "c":
+                    sel_n = model.selected_tree_node()
+                    if sel_n is None or sel_n.section not in ("skills", "plugins") or not sel_n.key:
+                        raise ConfigError("Select a skill or plugin to configure client drivers (agy, codex, claude).")
+                    studio_prompt_kind = "targets"
+                    studio_prompt_label = f"Drivers for {sel_n.section}.{sel_n.key} (agy, codex, claude; 'all' resets): "
+                    studio_prompt_buf = ", ".join(sel_n.targets)
+                elif key == "p":
                     model.save_and_apply()
-                elif key == "H":
+                elif key == "b":
                     history_entries = model.history.list_entries(scope=None if is_studio else model.active_dir)
                     history_cursor = 0
                     history_mode = True
@@ -3594,7 +3616,7 @@ def run_curses_tui(model: TuiModel) -> int:
                         model.studio_toggle_plugin_in_pick()
                     elif key == "r":
                         model.reset_inherit_tree_node()
-                    elif key == "+":
+                    elif key in ("+", "="):
                         model.pin_tree_node(True)
                     elif key == "-":
                         model.pin_tree_node(False)
@@ -3604,7 +3626,7 @@ def run_curses_tui(model: TuiModel) -> int:
                         added = model.add_missing_deps_to_draft()
                         if not added:
                             model.status_message = "No unambiguous missing required dependencies."
-                    elif key in ("S", "s"):
+                    elif key == "s":
                         modal_title = f"Project Architecture & Routing ({CLI_NAME} status)"
                         modal_lines = model.render_overview_lines()
                         modal_wrap = False
@@ -3659,13 +3681,6 @@ def run_curses_tui(model: TuiModel) -> int:
                         studio_prompt_kind = "tags"
                         studio_prompt_label = f"Tags for {sel_n.section}.{sel_n.key} (space/comma separated, empty clears): "
                         studio_prompt_buf = ", ".join(sel_n.tags)
-                    elif key == "T":
-                        sel_n = model.selected_tree_node()
-                        if sel_n is None or sel_n.section not in ("skills", "plugins") or not sel_n.key:
-                            raise ConfigError("Select a skill or plugin to configure target drivers (agy, codex, claude).")
-                        studio_prompt_kind = "targets"
-                        studio_prompt_label = f"Drivers for {sel_n.section}.{sel_n.key} (agy, codex, claude; 'all' resets): "
-                        studio_prompt_buf = ", ".join(sel_n.targets)
                     elif key == "i":
                         sel_n = model.selected_tree_node()
                         if sel_n is not None and sel_n.kind == "marketplace" and sel_n.key:

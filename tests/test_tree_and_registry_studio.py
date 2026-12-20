@@ -653,26 +653,34 @@ priority = 20
             self.assertEqual(tui.effective_layout(140, 40), "tree")
             self.assertAlmostEqual(tui.adjust_split_ratio(0.05), 0.53)
 
-            # 4. Non-Latin (Russian / Ukrainian / Belarusian) keyboard layout hotkeys map to physical QWERTY keys!
+            # 4. Shift-free, case-insensitive, layout-agnostic hotkeys (Russian / Ukrainian / Belarusian -> lowercase QWERTY)!
+            self.assertFalse(tui.toggle_all_tree_expanded())
+            self.assertTrue(tui.toggle_all_tree_expanded())
             expected_pairs = (
                 ("\u043e", "j"),  # down
+                ("\u041e", "j"),  # down (Shift/Caps)
                 ("\u043b", "k"),  # up
                 ("\u0440", "h"),  # collapse / left
+                ("\u0420", "h"),  # collapse / left (Shift/Caps never opens history!)
                 ("\u0434", "l"),  # expand / right
                 ("\u0445", "["),  # prev layer / registry
+                ("\u0425", "["),  # prev layer (Shift)
                 ("\u044a", "]"),  # next layer / registry
+                ("\u042a", "]"),  # next layer (Shift)
+                ("{", "["),       # US Shift+[
+                ("}", "]"),       # US Shift+]
                 ("\u0444", "a"),  # All MP
                 ("\u0448", "i"),  # +/–Registry
                 ("\u043f", "g"),  # Project <-> Studio
                 ("\u0437", "p"),  # Apply
-                ("\u0417", "P"),  # Apply (Shift)
+                ("\u0417", "p"),  # Apply (Shift/Caps)
                 ("\u0439", "q"),  # Quit
-                ("\u0419", "Q"),  # Quit (Shift)
-                ("\u044f", "z"),  # Collapse
-                ("\u042f", "Z"),  # Expand all
+                ("\u0419", "q"),  # Quit (Shift/Caps)
+                ("\u044f", "z"),  # Toggle fold/expand
+                ("\u042f", "z"),  # Toggle fold/expand (Shift/Caps)
                 ("\u043c", "v"),  # Diff
                 ("\u044b", "s"),  # Diagram / Save
-                ("\u042b", "S"),  # Diagram (Shift)
+                ("\u042b", "s"),  # Diagram (Shift/Caps)
                 ("\u044c", "m"),  # Move
                 ("\u043a", "r"),  # Inherit / Restore
                 ("\u0432", "d"),  # Deps / Don't save
@@ -681,12 +689,19 @@ priority = 20
                 ("\u0443", "e"),  # Edit TOML snippet
                 ("\u0442", "n"),  # New native item
                 ("\u0435", "t"),  # Tags
-                ("\u0415", "T"),  # Drivers
+                ("\u0415", "t"),  # Tags (Shift/Caps never triggers Drivers!)
+                ("\u0441", "c"),  # Client drivers
+                ("\u0421", "c"),  # Client drivers (Shift/Caps)
+                ("C", "c"),       # ASCII Caps normalized
+                ("\u0438", "b"),  # Backups / Write history
                 ("\u0447", "x"),  # Delete
                 ("\u0433", "u"),  # Undo
-                ("\u0420", "H"),  # History
-                ("\u0411", "<"),  # Split narrower
-                ("\u042e", ">"),  # Split wider
+                ("\u0431", ","),  # Split narrower (no Shift)
+                ("\u044e", "."),  # Split wider (no Shift)
+                ("\u0411", "<"),  # Split narrower (Shift)
+                ("\u042e", ">"),  # Split wider (Shift)
+                ("\x04", "\x04"), # Ctrl+D preview scroll
+                ("\x15", "\x15"), # Ctrl+U preview scroll
                 ("j", "j"),       # ASCII unchanged
                 (259, 259),       # curses int keycode unchanged
             )

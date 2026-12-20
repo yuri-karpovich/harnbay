@@ -59,19 +59,19 @@ No shell commands or secrets are allowed inside project `.harnbay.toml` files �
 
 ### Interactive Terminal UI (`hb`)
 
-Run `hb` in any folder to open the interactive TUI — toggle plugins, individual skills, MCP `@variants`, and rules, see unapplied draft edits highlighted in Amber/Yellow before pressing `[P] Apply`, switch across parent/child `.harnbay.toml` layers (`[` / `]`), promote or push down settings (`m`), and read syntax-highlighted `SKILL.md` / rule / TOML previews side-by-side:
+Run `hb` in any folder to open the interactive TUI — toggle plugins, individual skills, MCP `@variants`, and rules, see unapplied draft edits highlighted in Amber/Yellow before pressing `[p] Apply`, switch across parent/child `.harnbay.toml` layers (`[` / `]`), promote or push down settings (`m`), and read syntax-highlighted `SKILL.md` / rule / TOML previews side-by-side:
 
 ```text
  LAYERS  [ 1: GLOBAL (~) ] ──▶ [ 2: GROUP (acme) ] ──▶  ● 3: PROJECT (billing) *   [[/]] layer · [g] Studio
- PROJECT MODE: PROJECT (billing) · File: ~/projects/acme/billing/.harnbay.toml · ★ 1 unapplied ([P] Apply)
+ PROJECT MODE: PROJECT (billing) · File: ~/projects/acme/billing/.harnbay.toml · ★ 1 unapplied ([p] Apply)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
- Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z/Z] Fold  [Tab] Split              Filter:All
+ Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z] Fold  [Tab] Split                 Filter:All
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
   ▼ 1: Plugins (5 active)                       │ mcp.postgres  [ON (@acme-staging)]  (✎ native)  [★ UNAPPLIED]
     ▼ ● issue-tracker @team-plugins       acme  │ In PROJECT (billing): '@acme-staging'
       • ● triage-ticket                         │ registry: work · variants: @acme/@acme-staging/@local
     ▶ ● context7 @official                   ~  │ Origin: ~/projects/acme/billing/.harnbay.toml='@acme-staging'
-    ▶ ● pr-review @team-plugins              ~  │ ── Preview (14 lines) · [J/K] scroll · [Tab] layout · [o] edit
+    ▶ ● pr-review @team-plugins              ~  │ ── Preview (14 lines) · [^D/^U] scroll · [Tab] layout · [o] edit
  *▼ 2: Standalone MCP (2 active)                │ Variant @acme-staging:
     ▼ ● github (@acme)                    acme  │   Registry  : work
       • ● @acme                           acme  │   Transport : stdio (runner:devbox-ssh)
@@ -197,7 +197,7 @@ hb register github --variant work \
 ```bash
 cd ~/projects/my-app
 
-# Launch the interactive TUI (toggle items with Space, press P to Save & Apply)...
+# Launch the interactive TUI (toggle items with Space, press p to Save & Apply)...
 hb
 
 # ...or configure scriptably via CLI:
@@ -367,7 +367,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.4.1.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.4.2.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 
