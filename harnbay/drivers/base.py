@@ -132,6 +132,42 @@ def select_standalone_skills(
     return links
 
 
-def select_extra_rules(profile: ResolvedProfile, base_profile: ResolvedProfile) -> list[str]:
-    base_on = {r for r, item in base_profile.rules.items() if item.enabled}
-    return [r for r, item in profile.rules.items() if item.enabled and r not in base_on]
+def select_active_rule_pairs(profile: ResolvedProfile) -> list[tuple[str, str]]:
+    return [
+        (r, item.variant)
+        for r, item in sorted(profile.rules.items())
+        if item.enabled and item.variant
+    ]
+
+
+def select_extra_rules(profile: ResolvedProfile, base_profile: ResolvedProfile) -> list[tuple[str, str]]:
+    return [
+        (r, item.variant)
+        for r, item in sorted(profile.rules.items())
+        if item.enabled
+        and item.variant
+        and (not base_profile.rules[r].enabled or base_profile.rules[r].variant != item.variant)
+    ]
+
+
+def select_rule_symlinks(
+    catalog: Catalog,
+    rule_pairs: list[tuple[str, str]],
+    store: Store,
+    *,
+    prefix: str = "",
+    target_dir: Path | None = None,
+) -> dict[str, Path]:
+    links: dict[str, Path] = {}
+    for rname, vname in rule_pairs:
+        rentry = catalog.rules.get(rname)
+        if rentry is None or vname not in rentry.variants:
+            continue
+        vspec = rentry.variants[vname]
+        if vspec.fetched and vspec.path.is_file():
+            links[f"{prefix}{rname}.md"] = vspec.path
+    if links and store.rule_refs_dir.is_dir():
+        existing_ref = (target_dir / "references") if target_dir is not None else None
+        if existing_ref is None or existing_ref.is_symlink() or not existing_ref.exists():
+            links["references"] = store.rule_refs_dir
+    return links

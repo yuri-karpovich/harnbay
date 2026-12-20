@@ -323,22 +323,40 @@ def resolve_profile(
             f"choose a variant ({opts}) in [mcp]."
         )
 
-    # 3. Rules + auto_rules from active runners
+    # 3. Rules (boolean + @variant) + auto_rules from active runners
     rule_state: dict[str, dict[str, Any]] = {
-        rname: {"enabled": False, "layer": None, "explicit": False, "steps": []}
+        rname: {"enabled": False, "variant": None, "layer": None, "explicit": False, "steps": []}
         for rname in catalog.rules
     }
     for fp, data in layers:
         for rname, val in data.get("rules", {}).items():
-            if rname not in catalog.rules:
+            entry = catalog.rules.get(rname)
+            if entry is None:
                 raise ConfigError(f"Unknown rule {rname!r} in {fp}.")
-            if not isinstance(val, bool):
-                raise ConfigError(f"Rule {rname!r} in {fp} only accepts true or false.")
             rst = rule_state[rname]
-            rst["enabled"] = val
+            rst["steps"].append(ProvenanceStep(layer_path=fp, raw_key=f"rules.{rname}", value=val))
             rst["layer"] = fp
             rst["explicit"] = True
-            rst["steps"].append(ProvenanceStep(layer_path=fp, raw_key=f"rules.{rname}", value=val))
+            if val is False:
+                rst["enabled"] = False
+                rst["variant"] = None
+            elif val is True:
+                if entry.default_variant is None:
+                    opts = ", ".join(f'"@{v}"' for v in sorted(entry.variants))
+                    raise ConfigError(
+                        f"Rule {rname!r} has multiple variants ({opts}) and no default; specify one explicitly in {fp}."
+                    )
+                rst["enabled"] = True
+                rst["variant"] = entry.default_variant
+            else:
+                v_want = val[1:]
+                if v_want not in entry.variants:
+                    opts = ", ".join(f'"@{v}"' for v in sorted(entry.variants))
+                    raise ConfigError(
+                        f"Unknown variant {val!r} for rules.{rname} in {fp} (available: {opts})."
+                    )
+                rst["enabled"] = True
+                rst["variant"] = v_want
 
     auto_rules: set[str] = set()
     for srv, mst in mcp_state.items():
@@ -346,12 +364,18 @@ def resolve_profile(
             continue
         vspec = catalog.mcp[srv].variants[mst["variant"]]
         if vspec.auto_rule and vspec.auto_rule in catalog.rules:
+            rentry = catalog.rules[vspec.auto_rule]
             rst = rule_state[vspec.auto_rule]
             if not (rst["explicit"] and not rst["enabled"]):
-                auto_rules.add(vspec.auto_rule)
-                if not rst["enabled"]:
-                    rst["enabled"] = True
-                    rst["layer"] = mst["layer"]
+                def_var = rentry.default_variant or (
+                    next(iter(rentry.variants)) if len(rentry.variants) == 1 else None
+                )
+                if def_var is not None or rst["enabled"]:
+                    auto_rules.add(vspec.auto_rule)
+                    if not rst["enabled"]:
+                        rst["enabled"] = True
+                        rst["variant"] = def_var
+                        rst["layer"] = mst["layer"]
 
     # Materialize ResolvedItem dicts
     resolved_skills: dict[str, ResolvedItem] = {}
@@ -395,16 +419,22 @@ def resolve_profile(
 
     resolved_rules: dict[str, ResolvedItem] = {}
     for rname, rst in sorted(rule_state.items()):
-        rspec = catalog.rules[rname]
+        rentry = catalog.rules[rname]
+        rvspec = rentry.variants[rst["variant"]] if rst["enabled"] and rst["variant"] else None
+        r_tags = (
+            rvspec.tags
+            if rvspec is not None
+            else merge_tags(*(v.tags for v in rentry.variants.values()))
+        )
         resolved_rules[rname] = ResolvedItem(
             group="rules",
             key=rname,
             enabled=rst["enabled"],
-            variant=None,
+            variant=rst["variant"],
             source_layer=rst["layer"],
             via_plugin=None,
             steps=tuple(rst["steps"]),
-            tags=rspec.tags,
+            tags=r_tags,
             targets=catalog.clients,
         )
 
@@ -560,6 +590,10 @@ def resolve_profile(
                     provs = catalog.plugins_by_name[t_key]
                     if len(provs) > 1:
                         choices = tuple(p.marketplace for p in provs)
+                elif t_grp == "rules" and t_key in catalog.rules:
+                    rentry = catalog.rules[t_key]
+                    if rentry.default_variant is None:
+                        choices = tuple(sorted(rentry.variants))
                 missing_deps.append(
                     MissingDep(required_by=subj, target=ref, hard=is_hard, variant_choices=choices)
                 )

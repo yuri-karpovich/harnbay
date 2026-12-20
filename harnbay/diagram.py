@@ -150,9 +150,12 @@ def render_status_diagram(
     active_skills = [item for item in profile.skills.values() if item.enabled]
     active_rules = [item for item in profile.rules.values() if item.enabled]
     base_skill_keys = {k for k, v in base_profile.skills.items() if v.enabled}
-    base_rule_keys = {k for k, v in base_profile.rules.items() if v.enabled}
     non_std_skills = [item for item in active_skills if item.key not in base_skill_keys]
-    non_std_rules = [item for item in active_rules if item.key not in base_rule_keys]
+    non_std_rules = [
+        item
+        for item in active_rules
+        if not base_profile.rules[item.key].enabled or base_profile.rules[item.key].variant != item.variant
+    ]
 
     active_hooks: list[str] = []
     for pname in sorted(profile.whole_plugins | profile.decomposed_plugins):

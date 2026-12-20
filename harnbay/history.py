@@ -62,7 +62,7 @@ def _write_atomic_symlink(path: Path, target: str) -> None:
 
 
 def _cleanup_empty_managed_dirs(path: Path, stop_at: Path) -> None:
-    managed_dir_names = {"skills", "rules", ".agents", ".codex", ".claude"}
+    managed_dir_names = {"skills", "rules", APP_NAME, ".agents", ".codex", ".claude"}
     cur = path.parent
     while cur != stop_at and cur.name in managed_dir_names:
         try:
@@ -273,25 +273,51 @@ class HistoryManager:
             if rec.get("redacted_history"):
                 patch = rec["partial_patch"]
                 p_scope = patch["scope"]
+                p_mode = patch.get("mode", "project")
                 expected_after = patch["after"]
                 target_before = patch["before"]
                 cur_raw = path.read_text(encoding="utf-8") if path.is_file() else "{}"
                 doc = json.loads(cur_raw) if cur_raw.strip() else {}
-                cur_sub = doc.get("projects", {}).get(p_scope, {}).get("mcpServers")
-                if canonical_json_hash(cur_sub) != canonical_json_hash(expected_after) and not force:
-                    raise OwnershipConflictError(
-                        f"Scoped entry in {path} changed since {entry_id}; pass --force to restore."
-                    )
                 new_doc = copy.deepcopy(doc)
-                proj_tbl = new_doc.setdefault("projects", {}).setdefault(p_scope, {})
-                if target_before is None:
-                    proj_tbl.pop("mcpServers", None)
-                    if not proj_tbl:
-                        new_doc["projects"].pop(p_scope, None)
-                    if not new_doc.get("projects"):
-                        new_doc.pop("projects", None)
+                if p_mode == "global_mcp":
+                    m_keys: list[str] = list(patch.get("managed_keys", []))
+                    cur_top_all = doc.get("mcpServers") if isinstance(doc.get("mcpServers"), dict) else {}
+                    cur_sub: Any = {k: cur_top_all[k] for k in m_keys if k in cur_top_all}
+                    if canonical_json_hash(cur_sub) != canonical_json_hash(expected_after) and not force:
+                        raise OwnershipConflictError(
+                            f"Global mcpServers entry in {path} changed since {entry_id}; pass --force to restore."
+                        )
+                    top_tbl = new_doc.setdefault("mcpServers", {})
+                    for k in m_keys:
+                        if isinstance(target_before, dict) and k in target_before:
+                            top_tbl[k] = target_before[k]
+                        else:
+                            top_tbl.pop(k, None)
+                    if not top_tbl:
+                        new_doc.pop("mcpServers", None)
+                    new_patch = {
+                        "mode": "global_mcp",
+                        "scope": p_scope,
+                        "managed_keys": m_keys,
+                        "before": cur_sub,
+                        "after": target_before,
+                    }
                 else:
-                    proj_tbl["mcpServers"] = target_before
+                    cur_sub = doc.get("projects", {}).get(p_scope, {}).get("mcpServers")
+                    if canonical_json_hash(cur_sub) != canonical_json_hash(expected_after) and not force:
+                        raise OwnershipConflictError(
+                            f"Scoped entry in {path} changed since {entry_id}; pass --force to restore."
+                        )
+                    proj_tbl = new_doc.setdefault("projects", {}).setdefault(p_scope, {})
+                    if target_before is None:
+                        proj_tbl.pop("mcpServers", None)
+                        if not proj_tbl:
+                            new_doc["projects"].pop(p_scope, None)
+                        if not new_doc.get("projects"):
+                            new_doc.pop("projects", None)
+                    else:
+                        proj_tbl["mcpServers"] = target_before
+                    new_patch = {"mode": "project", "scope": p_scope, "before": cur_sub, "after": target_before}
                 new_raw = json.dumps(new_doc, indent=2, ensure_ascii=False) + "\n"
                 inverse_changes.append(
                     PlannedChange(
@@ -301,7 +327,7 @@ class HistoryManager:
                         after_kind="file",
                         after_text=new_raw,
                         redacted_history=True,
-                        partial_patch={"scope": p_scope, "before": cur_sub, "after": target_before},
+                        partial_patch=new_patch,
                     )
                 )
                 continue

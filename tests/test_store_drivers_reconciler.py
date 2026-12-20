@@ -152,13 +152,21 @@ class StoreDriversAndReconcilerTests(unittest.TestCase):
         )
         agy_mcps = a_ops[corp / ".agents/mcp_config.json"].payload["mcpServers"]
         self.assertEqual(set(agy_mcps.keys()), {"browser-devtools", "github"})
-        self.assertIn(corp / ".agents/rules/harnbay.md", a_ops)
+        self.assertIn(corp / ".agents/rules", a_ops)
+        self.assertEqual(
+            set(a_ops[corp / ".agents/rules"].payload.keys()),
+            {"harnbay--remote-bridge.md", "harnbay--ruby-style.md", "harnbay--ticket-attribution.md"},
+        )
 
         claude_drv = ClaudeDriver()
         c_ops = {op.path: op for op in claude_drv.plan_project(self.catalog, corp, prof, self.base, self.store)}
         self.assertNotIn(corp / ".mcp.json", c_ops)
         self.assertIn(self.home / ".claude.json", c_ops)
-        self.assertIn(corp / ".claude/rules/harnbay.md", c_ops)
+        self.assertIn(corp / ".claude/rules/harnbay", c_ops)
+        self.assertEqual(
+            set(c_ops[corp / ".claude/rules/harnbay"].payload.keys()),
+            {"remote-bridge.md", "ruby-style.md", "ticket-attribution.md"},
+        )
 
     def test_preserves_unmanaged_permissions_and_redacts_claude_json_in_history(self) -> None:
         proj = self.home / "projects/billing-service"

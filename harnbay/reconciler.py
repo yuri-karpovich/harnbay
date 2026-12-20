@@ -233,9 +233,10 @@ def _plan_json_merge(
     next_lists: dict[str, dict[str, str]] = {}
 
     scope_key = str(scope)
+    is_claude_global_mcp = is_claude_account_json and "projects" not in (op.payload or {})
     claude_before_sub = (
         copy.deepcopy((_get_nested_dict(doc, ("projects", scope_key), create=False) or {}).get("mcpServers"))
-        if is_claude_account_json
+        if (is_claude_account_json and not is_claude_global_mcp)
         else None
     )
 
@@ -309,9 +310,28 @@ def _plan_json_merge(
 
     claude_after_sub = (
         copy.deepcopy((_get_nested_dict(working, ("projects", scope_key), create=False) or {}).get("mcpServers"))
-        if is_claude_account_json
+        if (is_claude_account_json and not is_claude_global_mcp)
         else None
     )
+    partial_patch: dict[str, Any] | None = None
+    if is_claude_account_json:
+        if is_claude_global_mcp:
+            managed_top_keys = sorted(
+                k.split("/", 1)[1]
+                for k in (set(prev_keys) | set(next_keys))
+                if k.startswith("mcpServers/") and "/" in k
+            )
+            doc_top = doc.get("mcpServers") if isinstance(doc.get("mcpServers"), dict) else {}
+            work_top = working.get("mcpServers") if isinstance(working.get("mcpServers"), dict) else {}
+            partial_patch = {
+                "mode": "global_mcp",
+                "scope": scope_key,
+                "managed_keys": managed_top_keys,
+                "before": {k: copy.deepcopy(doc_top[k]) for k in managed_top_keys if k in doc_top},
+                "after": {k: copy.deepcopy(work_top[k]) for k in managed_top_keys if k in work_top},
+            }
+        else:
+            partial_patch = {"mode": "project", "scope": scope_key, "before": claude_before_sub, "after": claude_after_sub}
 
     has_our_entries = bool(next_keys or next_lists)
     if not working and not is_global_root_file and created_by_us:
@@ -345,9 +365,7 @@ def _plan_json_merge(
         after_kind="file",
         after_text=after_text,
         redacted_history=is_claude_account_json,
-        partial_patch={"scope": scope_key, "before": claude_before_sub, "after": claude_after_sub}
-        if is_claude_account_json
-        else None,
+        partial_patch=partial_patch,
     )
     return change, next_state
 
@@ -449,22 +467,33 @@ def _plan_write_text(
     path = op.path
     if is_git_tracked(path):
         raise OwnershipConflictError(f"Refusing to overwrite git-tracked file: {path}")
-    existed = path.is_file()
-    before_text = path.read_text(encoding="utf-8") if existed else ""
+    if path.is_symlink():
+        if not force:
+            raise OwnershipConflictError(
+                f"Refusing to replace symlink {path} -> {os.readlink(path)}; pass --force to replace with managed file."
+            )
+        before_kind = "symlink"
+        before_text = os.readlink(path)
+    elif path.is_file():
+        before_kind = "file"
+        before_text = path.read_text(encoding="utf-8")
+    else:
+        before_kind = "absent"
+        before_text = ""
     after_text = str(op.payload or "")
     prev_hash = (prev_entry or {}).get("text_sha256")
-    if existed and prev_hash and path.name == "AGENTS.md":
+    if before_kind == "file" and prev_hash and path.name in ("AGENTS.md", "CLAUDE.md"):
         if sha256_text(before_text) != prev_hash and before_text != after_text and not force:
             raise OwnershipConflictError(
                 f"{path} was modified manually since last sync; pass --force to overwrite."
             )
     next_state = {
         "kind": "write_text",
-        "created_by_us": bool((prev_entry or {}).get("created_by_us", not existed)),
+        "created_by_us": bool((prev_entry or {}).get("created_by_us", before_kind == "absent")),
         "text_sha256": sha256_text(after_text),
     }
     return (
-        PlannedChange(path, "file" if existed else "absent", before_text, "file", after_text),
+        PlannedChange(path, before_kind, before_text, "file", after_text),
         next_state,
     )
 

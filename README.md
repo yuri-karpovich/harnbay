@@ -115,7 +115,9 @@ Run `hb tui` to toggle tools, cycle `@variants`, switch across parent/child `.ha
 ## Features
 
 - **Cascading `.harnbay.toml` layers** — configure once for an entire folder of 50 microservices (`~/projects/acme/.harnbay.toml`), override single keys in special repos, or reset inheritance with `inherit = false`.
-- **`@variant` polymorphism** — bind `github = "@work"` in one directory and `github = "@personal"` in another. Prompts, skills, and rules keep referencing the same `github` tool name everywhere.
+- **`@variant` polymorphism for MCPs and Rules** — bind `mcp.github = "@work"` and `rules.git = "@work"` in one directory and `@personal` in another. Prompts, skills, and relative rule links (`./git.md`) keep referencing the same canonical name everywhere.
+- **Canonical rule overlays & `@./...` imports** — links active rules under canonical `<rule>.md` filenames inside `.claude/rules/` and `.agents/rules/` (preserving Claude Code `paths:` frontmatter and `./references/...` links without custom syntax), while expanding standard `@./path.md` imports for single-file clients like Codex.
+- **Composable multi-registry layering (`registries.toml`)** — layer multiple independent catalogs (e.g. `core` priority 10, `work` priority 20, `personal` priority 30) via `hb registry add`. Registries add `@variants` to shared MCPs/rules without clobbering each other, higher priority wins on exact collisions, and work laptops never need to clone personal registries.
 - **Multi-client drivers** — compiles one profile into native files for **Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, and **Claude Code (`claude`)** simultaneously, including partial plugin decomposition when you disable a single skill inside a larger plugin.
 - **Interactive two-pane TUI (`hb tui`)** — word-wrapped live Markdown/TOML preview, `$VISUAL`/`$EDITOR` integration (`o`), `#tag` search, `[` / `]` layer switching with blast-radius warnings, and `m` to promote keys up to a parent layer or push them down into selected child repositories.
 - **Strict per-MCP secret isolation** — generates `0700` wrapper launchers in `~/.harnbay/store/launchers/` that export *only* the exact environment variables declared by that specific MCP server (with optional `env_map` renaming), rather than dumping your entire secrets file into every subprocess.
@@ -228,13 +230,15 @@ hb init --github <your-github-user>/harnbay-registry --profile laptop
 
 `hb init` clones your lightweight registry, applies the `laptop` starter profile to `~/.harnbay.toml`, and shallow-clones **only** the plugin marketplaces actually enabled in that profile.
 
-Manage or switch registries anytime:
+Manage, switch, or compose multiple registries anytime (`~/.harnbay/registries.toml`):
 
 ```bash
-hb registry                                   # Inspect current mode (local vs github)
-hb registry pull                              # Pull catalog updates from GitHub
-hb registry use ~/dotfiles/harnbay-registry   # Switch to a local working directory
-hb registry use --github <your-github-user>/my-registry  # Switch to a GitHub registry
+hb registry                                   # Inspect active registries & priorities
+hb registry add core --github <user>/hb-core --priority 10
+hb registry add work --github <user>/hb-work --priority 20
+hb registry add personal --github <user>/hb-personal --priority 30 --default
+hb registry pull                              # Pull updates across all git-backed registries
+hb registry use ~/dotfiles/harnbay-registry   # Or use a single local working directory
 ```
 
 For machine-specific overrides that should never be committed to Git, place extra tables in `~/.harnbay/catalog.local.toml` — `harnbay` deep-merges them automatically on load.
@@ -247,9 +251,9 @@ For machine-specific overrides that should never be committed to Git, place extr
 
 | Client | Global Base (`hb build`) | Per-Project (`hb up`) |
 |---|---|---|
-| **Antigravity (`agy`)** | `~/.gemini/config/AGENTS.md`<br>`~/.gemini/config/mcp_config.json`<br>`~/.gemini/config/plugins/` *(base plugins only)* | `.agents/plugins.json` *(points to `~/.harnbay/store/agy-plugins`)*<br>`.agents/mcp_config.json`<br>`.agents/skills/<skill>` *(symlinks)*<br>`.agents/rules/harnbay.md`<br>`.agents/hooks.json` |
+| **Antigravity (`agy`)** | `~/.gemini/config/AGENTS.md`<br>`~/.gemini/config/mcp_config.json`<br>`~/.gemini/config/plugins/` *(base plugins only)* | `.agents/plugins.json` *(points to `~/.harnbay/store/agy-plugins`)*<br>`.agents/mcp_config.json`<br>`.agents/skills/<skill>` *(symlinks)*<br>`.agents/rules/harnbay--<rule>.md` *(namespaced rule symlinks)*<br>`.agents/hooks.json` |
 | **OpenAI Codex (`codex`)** | `~/.codex/AGENTS.md`<br>`~/.codex/config.toml` *(preserves user settings, models & trust)*<br>`~/.codex/plugins/cache/` | `.codex/config.toml` *(managed `# >>> harnbay` block)*<br>`.agents/skills/<skill>` *(shared symlinks)* |
-| **Claude Code (`claude`)** | `~/.claude/settings.json` (`enabledPlugins`) | `.claude/settings.local.json` *(preserves `permissions`)*<br>`~/.claude.json` (`projects.<abs_path>.mcpServers`, history-redacted)<br>`.claude/skills/<skill>`<br>`.claude/rules/harnbay.md` |
+| **Claude Code (`claude`)** | `~/.claude/CLAUDE.md`<br>`~/.claude/rules/<rule>.md` *(preserves `paths:` frontmatter)*<br>`~/.claude/settings.json` (`enabledPlugins`)<br>`~/.claude.json` *(global `mcpServers`, history-redacted)* | `.claude/settings.local.json` *(preserves `permissions`)*<br>`~/.claude.json` (`projects.<abs_path>.mcpServers`, history-redacted)<br>`.claude/skills/<skill>`<br>`.claude/rules/harnbay/<rule>.md` *(canonical overlay symlinks)* |
 
 ---
 
@@ -263,10 +267,23 @@ personal_env  = "~/.config/ai/personal.env"
 project_roots = ["~/projects"]
 clients       = ["agy", "codex"] # add "claude" to also generate Claude Code files
 
-[sources.rules]
-path      = "./rules"
-base_file = "base.md"
-ordered   = ["git.md", "code-style.md", "ruby-style.md"]
+[rules.base]
+path = "./rules/base.md"
+base = true
+
+[rules.code-style]
+path = "./rules/code-style.md"
+
+[rules.ruby-style]
+path = "./rules/ruby-style.md"
+
+[rules.git.variants.work]
+path = "./rules/git-work.md"
+tags = ["work"]
+
+[rules.git.variants.personal]
+path = "./rules/git-personal.md"
+tags = ["personal"]
 
 [sources.marketplaces]
 team-plugins = { git = "git@github.com:acme/claude-plugins.git", tags = ["work"] }
@@ -323,8 +340,8 @@ recommends = ["mcp.github"]
 | `hb up [--all] [--with-deps] [--force]` | Lazily clone any newly enabled Git sources and reconcile client files |
 | `hb build [--pull] [--force]` | Rebuild `~/.harnbay/store/`, secret launchers, `catalog.index.json`, and global base |
 | `hb init [<path>] [--github <owner>/<repo>] [--profile <name>]` | Bootstrap `harnbay` (defaults to local registry if no remote is given) |
-| `hb registry [status\|use\|pull]` | Inspect active registry, switch between local path and GitHub, or pull updates |
-| `hb register <name> [--variant V] (--url U \| --command C \| --runner R)` | Append a new MCP server or `@variant` to `catalog.toml` |
+| `hb registry [status\|list\|add\|remove\|use\|pull]` | Inspect, layer multiple prioritized registries, switch source, or pull updates |
+| `hb register <name> [--registry R] [--variant V] (--url U \| --command C \| --runner R)` | Append a new MCP server or `@variant` to a registry's `catalog.toml` |
 | `hb index` | Refresh `catalog.index.json` metadata from fetched marketplaces |
 | `hb history [--all]` / `hb undo` / `hb restore <id>` | Inspect or roll back atomic file write transactions |
 | `hb history-prune --keep <N>` | Prune old snapshots from `~/.harnbay/history/` (never pruned automatically) |
@@ -342,7 +359,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 

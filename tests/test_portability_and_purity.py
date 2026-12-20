@@ -80,8 +80,15 @@ class PortabilityAndPurityTests(unittest.TestCase):
         )
         metadata_files = {"README.md", "LICENSE", "pyproject.toml"}
         offenders: list[str] = []
+        ignored_local_dirs = {".git", "__pycache__", ".agents", ".codex", ".claude"}
         for fp in sorted(HARNBAY_REPO_ROOT.rglob("*")):
-            if not fp.is_file() or "__pycache__" in fp.parts or fp.suffix == ".pyc":
+            rel = fp.relative_to(HARNBAY_REPO_ROOT)
+            if (
+                not fp.is_file()
+                or bool(ignored_local_dirs & set(rel.parts))
+                or fp.suffix == ".pyc"
+                or fp.name in (".DS_Store", ".harnbay.toml")
+            ):
                 continue
             text = fp.read_text(encoding="utf-8")
             rel = fp.relative_to(HARNBAY_REPO_ROOT)
@@ -106,7 +113,7 @@ class PortabilityAndPurityTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(proc.stdout.strip(), "harnbay 0.1.0")
+        self.assertEqual(proc.stdout.strip(), "harnbay 0.2.0")
 
     def test_init_lazy_on_demand_cloning_symlink_register_and_local_catalog_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

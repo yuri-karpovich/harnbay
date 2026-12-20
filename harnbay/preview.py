@@ -45,14 +45,25 @@ def resolve_item_source(
     variant: str | None = None,
 ) -> tuple[Path | None, str]:
     home = catalog.home_dir
+    multi_reg = len(catalog.registries) > 1
     if section == "rules" and key in catalog.rules:
-        rspec = catalog.rules[key]
-        tag_hdr = f"[Tags: {' '.join('#' + t for t in rspec.tags)}]\n\n" if rspec.tags else ""
-        if rspec.path.is_file():
-            return rspec.path, tag_hdr + rspec.path.read_text(encoding="utf-8")
-        if not rspec.fetched:
+        rentry = catalog.rules[key]
+        vspec = rentry.variants[variant] if (variant and variant in rentry.variants) else rentry.get_variant()
+        meta_lines: list[str] = []
+        if len(rentry.variants) > 1 or vspec.variant != "default":
+            v_disp = ", ".join(f"@{vn}" + ("*" if vn == vspec.variant else "") for vn in sorted(rentry.variants))
+            meta_lines.append(f"[Variants: {v_disp}]")
+        if multi_reg or vspec.origin_registry != "default":
+            ov_s = f" (overrides: {', '.join(vspec.overridden_registries)})" if vspec.overridden_registries else ""
+            meta_lines.append(f"[Registry: {vspec.origin_registry}{ov_s}]")
+        if vspec.tags:
+            meta_lines.append(f"[Tags: {' '.join('#' + t for t in vspec.tags)}]")
+        tag_hdr = ("\n".join(meta_lines) + "\n\n") if meta_lines else ""
+        if vspec.path.is_file():
+            return vspec.path, tag_hdr + vspec.path.read_text(encoding="utf-8")
+        if not vspec.fetched:
             return None, tag_hdr + "(Rule repository not fetched yet — will clone on demand when enabled and applied)"
-        return rspec.path, tag_hdr + "(Rule file missing)"
+        return vspec.path, tag_hdr + "(Rule file missing)"
 
     if section == "skills" and key in catalog.skills:
         sk = catalog.skills[key]
@@ -62,7 +73,9 @@ def resolve_item_source(
             if sk.directory.is_dir()
             else []
         )
-        meta_lines: list[str] = []
+        meta_lines = []
+        if multi_reg or sk.origin_registry != "default":
+            meta_lines.append(f"[Registry: {sk.origin_registry}]")
         if sk.tags:
             meta_lines.append(f"[Tags: {' '.join('#' + t for t in sk.tags)}]")
         if siblings:
@@ -86,6 +99,7 @@ def resolve_item_source(
                     break
         summary = [
             f"Plugin     : {pspec.full_id} (v{pspec.version})",
+            f"Registry   : {pspec.origin_registry}",
             f"Directory  : {short_home_path(pspec.directory, home)}"
             + ("" if pspec.fetched else " (not fetched yet — clones on demand)"),
             f"Tags       : {' '.join('#' + t for t in pspec.tags) if pspec.tags else '(none)'}",
@@ -104,13 +118,19 @@ def resolve_item_source(
     if section == "mcp" and key in catalog.mcp:
         entry = catalog.mcp[key]
         lines: list[str] = []
-        real_cat = catalog.catalog_path.resolve() if catalog.catalog_path.exists() else catalog.catalog_path
-        target_path: Path | None = real_cat
+        reg_by_name = {r.name: r.catalog_path for r in catalog.registries}
+        default_cat = catalog.default_write_registry().catalog_path
+        target_path: Path | None = default_cat
+        snippet_pairs: list[tuple[Path, str]] = []
+        seen_cats: set[Path] = set()
         for vname in sorted(entry.variants):
             vspec = entry.variants[vname]
             rt = store.resolve_mcp_runtime(vspec)
             v_hdr = f"@{vname}" + (" (default)" if entry.default_variant == vname else "")
             lines.append(f"Variant {v_hdr}:")
+            if multi_reg or vspec.origin_registry != "default":
+                ov_s = f" (overrides: {', '.join(vspec.overridden_registries)})" if vspec.overridden_registries else ""
+                lines.append(f"  Registry  : {vspec.origin_registry}{ov_s}")
             lines.append(f"  Transport : {vspec.transport} ({vspec.via_label})")
             if "url" in rt:
                 lines.append(f"  URL       : {rt['url']}")
@@ -124,17 +144,24 @@ def resolve_item_source(
                 lines.append(f"  Env map   : {pairs}")
             if vspec.tags:
                 lines.append(f"  Tags      : {' '.join('#' + t for t in vspec.tags)}")
+            v_cat = reg_by_name.get(vspec.origin_registry, default_cat)
+            if v_cat not in seen_cats:
+                seen_cats.add(v_cat)
+                sn = _extract_catalog_mcp_snippet(v_cat, key)
+                if sn:
+                    snippet_pairs.append((v_cat, sn))
+                    target_path = v_cat
             if vspec.origin_plugin and vspec.origin_plugin in catalog.plugins_by_id:
                 p_mcp = catalog.plugins_by_id[vspec.origin_plugin].directory / ".mcp.json"
-                if p_mcp.is_file() and not _extract_catalog_mcp_snippet(real_cat, key):
+                if p_mcp.is_file() and not snippet_pairs:
                     target_path = p_mcp
             lines.append("")
 
-        snippet = _extract_catalog_mcp_snippet(real_cat, key)
-        if snippet:
-            lines.append(f"── {short_home_path(real_cat, home)} ──")
-            lines.append(snippet)
-        elif target_path and target_path != real_cat and target_path.is_file():
+        if snippet_pairs:
+            for s_cat, sn in snippet_pairs:
+                lines.append(f"── {short_home_path(s_cat, home)} ──")
+                lines.append(sn)
+        elif target_path and target_path != default_cat and target_path.is_file():
             lines.append(f"── {short_home_path(target_path, home)} ──")
             lines.append(target_path.read_text(encoding="utf-8"))
         return target_path, "\n".join(lines).strip()

@@ -79,6 +79,7 @@ class Store:
         self.agy_catalog_dir = self.root / "agy-plugins"
         self.codex_mp_dir = self.root / "codex-marketplaces"
         self.hooks_dir = self.root / "hooks"
+        self.rule_refs_dir = self.root / "rule-references"
 
     def launcher_path(self, vspec: McpVariantSpec) -> Path:
         safe_srv = vspec.server_name.replace(":", "_")
@@ -182,6 +183,32 @@ class Store:
                         hp.write_bytes(raw)
                         hp.chmod(0o755)
         return changed
+
+    def build_rule_references(self, *, dry_run: bool = False) -> list[Path]:
+        """Stage merged `rules/references/` files across registries (higher priority wins on filename collisions)."""
+        active_dirs = [d for d in self.catalog.rule_reference_dirs if d.is_dir()]
+        if not active_dirs:
+            if self.rule_refs_dir.exists():
+                if not dry_run:
+                    shutil.rmtree(self.rule_refs_dir)
+                return [self.rule_refs_dir]
+            return []
+
+        with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-rulerefs-") as tmp:
+            stage_dir = Path(tmp) / "refs"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            for rdir in active_dirs:
+                copy_tree_clean(rdir, stage_dir)
+            has_any = any(stage_dir.iterdir())
+            if not has_any:
+                if self.rule_refs_dir.exists():
+                    if not dry_run:
+                        shutil.rmtree(self.rule_refs_dir)
+                    return [self.rule_refs_dir]
+                return []
+            if self._sync_staged_dir(stage_dir, self.rule_refs_dir, dry_run=dry_run):
+                return [self.rule_refs_dir]
+        return []
 
     def _build_plugin_mcp_dict(self, pspec: PluginSpec) -> dict[str, Any]:
         servers: dict[str, Any] = {}

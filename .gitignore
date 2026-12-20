@@ -7,3 +7,7 @@ build/
 venv/
 .pytest_cache/
 .DS_Store
+.harnbay.toml
+.agents/
+.codex/
+.claude/

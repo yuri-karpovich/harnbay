@@ -313,6 +313,10 @@ class TuiModel:
             entry = self.catalog.mcp[key]
             if len(entry.variants) > 1 or entry.default_variant is None:
                 return tuple(sorted(entry.variants))
+        elif section == "rules" and key in self.catalog.rules:
+            rentry = self.catalog.rules[key]
+            if len(rentry.variants) > 1 or rentry.default_variant is None:
+                return tuple(sorted(rentry.variants))
         elif section == "plugins" and key in self.catalog.plugins_by_name:
             provs = self.catalog.plugins_by_name[key]
             if len(provs) > 1:
@@ -583,7 +587,7 @@ class TuiModel:
         ov = self._overrides()
         base_prof = resolve_profile(self.catalog, self.catalog.home_dir, layer_overrides=ov)
         prof = resolve_profile(self.catalog, project, layer_overrides=ov)
-        input_files = [self.catalog.catalog_path.resolve(), *base_prof.layer_files, *prof.layer_files]
+        input_files = [*self.catalog.input_files, *base_prof.layer_files, *prof.layer_files]
 
         all_ops = []
         client_owned: dict[str, set[Path]] = {cl: set() for cl in self.clients}

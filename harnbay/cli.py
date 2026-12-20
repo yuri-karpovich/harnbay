@@ -20,10 +20,15 @@ from .catalog import (
     git_remote_origin,
     is_remote_git_spec,
     load_catalog,
+    load_registries_manifest,
     normalize_git_url,
     parse_env_file,
+    registries_manifest_path,
+    render_registries_manifest,
     resolve_github_url,
+    resolve_registry_specs,
     sync_managed_git_registry,
+    validate_name,
 )
 from .diagram import profile_to_json_dict, render_status_diagram
 from .drivers import DRIVERS
@@ -56,7 +61,12 @@ EXPECTED_GIT_IGNORES = (
     ".agents/mcp_config.json",
     ".agents/skills/",
     f".agents/rules/{APP_NAME}.md",
+    f".agents/rules/{APP_NAME}--*.md",
+    ".agents/rules/references",
     ".agents/hooks.json",
+    ".claude/settings.local.json",
+    ".claude/skills/",
+    f".claude/rules/{APP_NAME}/",
 )
 
 DEFAULT_LOCAL_CATALOG_TEXT = f"""# Local {APP_NAME} registry catalog (default local mode)
@@ -176,11 +186,10 @@ def sync_store_and_global(
 ) -> dict[str, Any]:
     base_prof = resolve_profile(catalog, catalog.home_dir)
     launcher_changes = store.ensure_launchers()
+    rule_ref_changes = store.build_rule_references()
     agy_changes = store.build_agy_plugins(base_prof) if "agy" in clients else []
     codex_changes = store.build_codex_plugins() if "codex" in clients else []
-    managed_reg = (catalog.home_dir / STATE_DIR_NAME / "registry").resolve()
-    is_managed_remote_clone = catalog.registry_dir == managed_reg and git_remote_origin(managed_reg) is not None
-    index_updated = False if is_managed_remote_clone else catalog.write_index()
+    index_updated = catalog.write_index()
 
     g_ops = []
     for cl in clients:
@@ -189,7 +198,7 @@ def sync_store_and_global(
         home_dir=catalog.home_dir,
         scope=catalog.home_dir,
         ops=g_ops,
-        input_files=[catalog.catalog_path.resolve(), *base_prof.layer_files],
+        input_files=[*catalog.input_files, *base_prof.layer_files],
         force=force,
     )
     hid = history.commit(g_plan, action=action)
@@ -197,6 +206,7 @@ def sync_store_and_global(
         "history_id": hid,
         "index_updated": index_updated,
         "launchers_updated": [str(p) for p in launcher_changes],
+        "rule_refs_updated": [str(p) for p in rule_ref_changes],
         "agy_store_updated": [str(p) for p in agy_changes],
         "codex_store_updated": [str(p) for p in codex_changes],
         "global_files_updated": [str(c.path) for c in g_plan.changes],
@@ -205,8 +215,11 @@ def sync_store_and_global(
 
 def _unfetched_sources_for_profile(catalog: Catalog, prof: ResolvedProfile) -> list[str]:
     missing: set[str] = set()
-    if catalog.rules_git_url and not catalog.rules_fetched:
-        if catalog.base_rule_file is not None or any(it.enabled for it in prof.rules.values()):
+    if catalog.rules_git_sources and not catalog.rules_fetched:
+        if catalog.base_rule_file is not None or any(
+            it.enabled and not catalog.rules[rn].get_variant(it.variant).fetched
+            for rn, it in prof.rules.items()
+        ):
             missing.add("rules")
     for pname, pitem in prof.plugins.items():
         if pitem.enabled:
@@ -231,7 +244,7 @@ def _plan_project_for_clients(
 ) -> tuple[ResolvedProfile, ResolvedProfile, ReconcilePlan, dict[str, bool]]:
     base_prof = resolve_profile(catalog, catalog.home_dir)
     prof = resolve_profile(catalog, project)
-    input_files = [catalog.catalog_path.resolve(), *base_prof.layer_files, *prof.layer_files]
+    input_files = [*catalog.input_files, *base_prof.layer_files, *prof.layer_files]
 
     extra_warnings = list(prof.warnings)
     unfetched = _unfetched_sources_for_profile(catalog, prof)
@@ -469,20 +482,52 @@ def _point_catalog_link(catalog_link_path: Path, target_catalog: Path, *, force:
 
 
 def _describe_registry(home_dir: Path, catalog_link_path: Path) -> dict[str, Any]:
-    exists = catalog_link_path.exists()
-    is_link = catalog_link_path.is_symlink()
-    real_cat = catalog_link_path.resolve() if exists else catalog_link_path
-    reg_dir = real_cat.parent
-    managed_reg_dir = (home_dir / STATE_DIR_NAME / "registry").resolve()
-    remote = git_remote_origin(reg_dir) if reg_dir.is_dir() else None
-    is_managed_clone = exists and reg_dir == managed_reg_dir and remote is not None
-    if is_managed_clone:
-        mode = "github" if "github.com" in (remote or "").lower() else "git"
-    else:
-        mode = "local"
+    mpath = registries_manifest_path(home_dir)
+    multi = mpath.is_file()
     local_override = home_dir / STATE_DIR_NAME / LOCAL_CATALOG_FILENAME
+    reg_records: list[dict[str, Any]] = []
+    if multi or catalog_link_path.is_file():
+        for spec in resolve_registry_specs(catalog_link_path, home_dir):
+            remote = spec.git_url or (git_remote_origin(spec.root_dir) if spec.root_dir.is_dir() else None)
+            reg_records.append(
+                {
+                    "name": spec.name,
+                    "priority": spec.priority,
+                    "mode": spec.mode,
+                    "registry_dir": str(spec.root_dir),
+                    "catalog_file": str(spec.catalog_path),
+                    "git_remote": remote,
+                    "default_write": spec.is_default_write,
+                }
+            )
+
+    exists = bool(reg_records) or catalog_link_path.exists()
+    is_link = catalog_link_path.is_symlink()
+    if reg_records:
+        primary = next((r for r in reg_records if r["default_write"]), reg_records[-1])
+        real_cat = Path(primary["catalog_file"])
+        reg_dir = Path(primary["registry_dir"])
+        remote = primary["git_remote"]
+        mode = primary["mode"]
+    else:
+        real_cat = catalog_link_path.resolve() if catalog_link_path.exists() else catalog_link_path
+        reg_dir = real_cat.parent
+        remote = git_remote_origin(reg_dir) if reg_dir.is_dir() else None
+        mode = "local"
+
+    managed_reg_dir = (home_dir / STATE_DIR_NAME / "registry").resolve()
+    managed_multi_root = (home_dir / STATE_DIR_NAME / "registries").resolve()
+    is_managed_clone = exists and (
+        reg_dir == managed_reg_dir or reg_dir.is_relative_to(managed_multi_root)
+    ) and remote is not None
+    if is_managed_clone and mode == "local":
+        mode = "github" if "github.com" in (remote or "").lower() else "git"
+
     return {
         "exists": exists,
+        "multi_registry": multi,
+        "registries_manifest": str(mpath),
+        "registries": reg_records,
         "mode": mode,
         "is_symlink": is_link,
         "catalog_link": str(catalog_link_path),
@@ -764,16 +809,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--profile", help=f"Starter profile name from <registry>/profiles/<name>{CONFIG_FILENAME}")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing catalog symlink or global client files")
 
-    p_reg_mgmt = sub.add_parser("registry", parents=[common], help="Inspect, switch (local <-> GitHub), or pull the active registry")
-    p_reg_mgmt.add_argument("reg_action", nargs="?", default="status", choices=("status", "use", "pull"), help="Registry action (default: status)")
-    p_reg_mgmt.add_argument("source", nargs="?", help="Target local folder, github:<owner>/<repo>, or Git URL (for `use`)")
-    p_reg_mgmt.add_argument("--github", help="Switch to GitHub registry '<owner>/<repo>' (for `use`)")
-    p_reg_mgmt.add_argument("--local", action="store_true", dest="use_local", help="Switch to local registry in ~/.harnbay/registry (for `use`)")
+    p_reg_mgmt = sub.add_parser(
+        "registry",
+        parents=[common],
+        help="Inspect, compose (add/remove), switch (use), or pull registry catalogs",
+    )
+    p_reg_mgmt.add_argument(
+        "reg_action",
+        nargs="?",
+        default="status",
+        choices=("status", "list", "add", "remove", "use", "pull"),
+        help="Registry action (default: status)",
+    )
+    p_reg_mgmt.add_argument("target", nargs="?", help="Registry name (for add/remove/pull) or target source (for use)")
+    p_reg_mgmt.add_argument("source", nargs="?", help="Local folder, github:<owner>/<repo>, or Git URL (for `add <name> <source>`)")
+    p_reg_mgmt.add_argument("--github", help="GitHub registry '<owner>/<repo>' (for `add` or `use`)")
+    p_reg_mgmt.add_argument("--local", action="store_true", dest="use_local", help="Use local managed directory (for `add` or `use`)")
     p_reg_mgmt.add_argument("--https", action="store_true", help="Use HTTPS instead of SSH for GitHub URL")
-    p_reg_mgmt.add_argument("--force", action="store_true", help="Force replacement of existing managed registry or symlink")
+    p_reg_mgmt.add_argument("--priority", type=int, help="Registry merge priority (higher overrides lower; for `add`)")
+    p_reg_mgmt.add_argument("--default", action="store_true", dest="set_default", help="Set as default target for `hb register` (for `add`)")
+    p_reg_mgmt.add_argument("--profile", help=f"Starter profile name from <registry>/profiles/<name>{CONFIG_FILENAME} (for `add`)")
+    p_reg_mgmt.add_argument("--force", action="store_true", help="Force replacement of existing managed registry or entry")
 
     p_reg = sub.add_parser("register", parents=[common], help="Register a standalone MCP server in catalog.toml")
     p_reg.add_argument("name", help="Public MCP server name")
+    p_reg.add_argument("--registry", dest="target_registry", help="Target registry name (defaults to default_write registry)")
     p_reg.add_argument("--variant", help="Optional variant name under [mcp.<name>.variants.<variant>]")
     p_reg.add_argument("--url", help="HTTPS Streamable MCP URL")
     p_reg.add_argument("--command", dest="mcp_command", help="Stdio executable command")
@@ -1000,11 +1060,27 @@ def run_cli(
             reg_act = getattr(ns, "reg_action", "status")
             force = bool(getattr(ns, "force", False))
             https = bool(getattr(ns, "https", False))
+            mpath = registries_manifest_path(home_dir)
 
-            if reg_act == "status":
+            if reg_act in ("status", "list"):
                 info = _describe_registry(home_dir, catalog_link_path)
                 if json_mode:
-                    print(json.dumps({"ok": True, "action": "registry-status", **info}, indent=2, ensure_ascii=False), file=out)
+                    print(json.dumps({"ok": True, "action": f"registry-{reg_act}", **info}, indent=2, ensure_ascii=False), file=out)
+                elif info["multi_registry"] or reg_act == "list":
+                    regs = info["registries"]
+                    if not regs:
+                        print("No registries initialized yet.", file=out)
+                    else:
+                        print("PRI  WRITE  NAME          MODE     DIRECTORY", file=out)
+                        for r in regs:
+                            w_mark = "  *  " if r["default_write"] else "     "
+                            rem = f"  ({r['git_remote']})" if r["git_remote"] else ""
+                            print(
+                                f"{r['priority']:>3}  {w_mark}  {r['name']:<12}  {r['mode']:<7}  {r['registry_dir']}{rem}",
+                                file=out,
+                            )
+                    ov_state = "present" if info["local_override_present"] else "absent"
+                    print(f"\nLOCAL OVERRIDE : {info['local_override_path']} ({ov_state})", file=out)
                 else:
                     print(f"MODE           : {info['mode']}" + (" (managed git clone)" if info["managed_clone"] else " (local filesystem)"), file=out)
                     print(f"CATALOG LINK   : {info['catalog_link']}" + (" (symlink)" if info["is_symlink"] else ""), file=out)
@@ -1015,14 +1091,183 @@ def run_cli(
                     print(f"LOCAL OVERRIDE : {info['local_override_path']} ({ov_state})", file=out)
                 return 0
 
-            if reg_act == "use":
+            if reg_act == "add":
+                raw_name = getattr(ns, "target", None)
+                if not raw_name:
+                    raise ConfigError(
+                        f"Specify a registry name for `{CLI_NAME} registry add <name> [<source>] [--github <owner>/<repo>]`."
+                    )
+                reg_name = validate_name(raw_name, "registry name")
                 src_spec = getattr(ns, "source", None)
+                gh_spec = getattr(ns, "github", None)
+                use_loc = bool(getattr(ns, "use_local", False))
+                if gh_spec and (src_spec or use_loc):
+                    raise ConfigError("Specify only one of --github, --local, or a registry path/URL.")
+
+                default_write, entries = load_registries_manifest(home_dir)
+                if not entries and catalog_link_path.is_file():
+                    real_first = catalog_link_path.resolve()
+                    first_dir = real_first.parent
+                    first_name = "primary" if reg_name == "base" else "base"
+                    managed_single = (home_dir / STATE_DIR_NAME / "registry").resolve()
+                    first_remote = git_remote_origin(first_dir)
+                    first_rec: dict[str, Any] = {"name": first_name, "priority": 10, "path": str(first_dir)}
+                    if first_dir == managed_single and first_remote:
+                        first_rec = {"name": first_name, "priority": 10, "git": first_remote, "path": str(first_dir)}
+                    elif first_remote:
+                        first_rec["git"] = first_remote
+                    entries.append(first_rec)
+                    default_write = first_name
+
+                existing_idx = next((i for i, e in enumerate(entries) if e["name"] == reg_name), None)
+                if existing_idx is not None and not force:
+                    raise OwnershipConflictError(
+                        f"Registry {reg_name!r} already exists in {mpath}; pass --force to update it."
+                    )
+                req_prio = getattr(ns, "priority", None)
+                if req_prio is not None:
+                    prio = int(req_prio)
+                elif existing_idx is not None:
+                    prio = int(entries[existing_idx]["priority"])
+                else:
+                    prio = (max(int(e["priority"]) for e in entries) + 10) if entries else 10
+
+                managed_slot = home_dir / STATE_DIR_NAME / "registries" / reg_name
+                if gh_spec or (src_spec and is_remote_git_spec(src_spec.strip())):
+                    git_url = (
+                        resolve_github_url(gh_spec, https=https)
+                        if gh_spec
+                        else normalize_git_url(src_spec.strip(), https=https)
+                    )
+                    sync_managed_git_registry(git_url, managed_slot, force=force)
+                    reg_dir = managed_slot.resolve()
+                    if not (reg_dir / "catalog.toml").is_file():
+                        raise ConfigError(f"Cloned registry {git_url} does not contain catalog.toml at repository root.")
+                    new_entry: dict[str, Any] = {"name": reg_name, "git": git_url, "priority": prio}
+                    reg_mode = "github" if "github.com" in git_url.lower() else "git"
+                else:
+                    local_dir = Path(src_spec).expanduser() if src_spec else managed_slot
+                    if local_dir.is_file() and local_dir.name == "catalog.toml":
+                        local_dir = local_dir.parent
+                    _ensure_local_registry_scaffold(local_dir)
+                    reg_dir = local_dir.resolve()
+                    loc_remote = git_remote_origin(reg_dir)
+                    new_entry = {"name": reg_name, "path": str(reg_dir), "priority": prio}
+                    if loc_remote:
+                        new_entry["git"] = loc_remote
+                    reg_mode = "local"
+
+                if existing_idx is not None:
+                    entries[existing_idx] = new_entry
+                else:
+                    entries.append(new_entry)
+
+                if bool(getattr(ns, "set_default", False)) or not default_write:
+                    default_write = reg_name
+
+                mpath.parent.mkdir(parents=True, exist_ok=True)
+                _commit_single_file_edit(
+                    history,
+                    mpath,
+                    render_registries_manifest(default_write, entries),
+                    action="registry-add",
+                )
+
+                req_prof = getattr(ns, "profile", None)
+                chosen_prof: str | None = None
+                if req_prof:
+                    avail_p = _discover_registry_profiles(reg_dir)
+                    if req_prof not in avail_p:
+                        opts = ", ".join(sorted(avail_p)) or "(none)"
+                        raise ConfigError(f"Unknown profile {req_prof!r} in {reg_dir / 'profiles'} (available: {opts}).")
+                    root_toml = home_dir / CONFIG_FILENAME
+                    if not root_toml.exists() or force:
+                        _commit_single_file_edit(
+                            history,
+                            root_toml,
+                            avail_p[req_prof].read_text(encoding="utf-8"),
+                            action="registry-profile",
+                        )
+                        chosen_prof = req_prof
+
+                catalog = load_catalog(catalog_link_path, home_dir=home_dir)
+                clients = _active_clients(catalog, cli_clients)
+                active_profs = discover_active_profiles(catalog, home_dir)
+                catalog, fetched_sources = ensure_sources_for_profiles(catalog, active_profs, pull_updates=False)
+                store = Store(catalog)
+                summary = sync_store_and_global(catalog, clients, store, history, force=force, action="registry-add-build")
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-add",
+                                "name": reg_name,
+                                "priority": prio,
+                                "mode": reg_mode,
+                                "registry_dir": str(reg_dir),
+                                "default_write": default_write == reg_name,
+                                "profile": chosen_prof,
+                                "fetched_sources": fetched_sources,
+                                "build": summary,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                        file=out,
+                    )
+                else:
+                    print(f"✓ Added registry {reg_name!r} (priority={prio}, mode={reg_mode}) -> {reg_dir}", file=out)
+                return 0
+
+            if reg_act == "remove":
+                rm_name = getattr(ns, "target", None)
+                if not rm_name:
+                    raise ConfigError(f"Specify a registry name for `{CLI_NAME} registry remove <name>`.")
+                default_write, entries = load_registries_manifest(home_dir)
+                if not entries:
+                    raise ConfigError(f"Multi-registry manifest {mpath} does not exist.")
+                remaining = [e for e in entries if e["name"] != rm_name]
+                if len(remaining) == len(entries):
+                    avail = ", ".join(e["name"] for e in entries)
+                    raise ConfigError(f"Unknown registry {rm_name!r} (configured: {avail}).")
+                if not remaining:
+                    raise ConfigError("Cannot remove the last remaining registry.")
+                if default_write == rm_name:
+                    default_write = sorted(remaining, key=lambda x: int(x["priority"]))[-1]["name"]
+                _commit_single_file_edit(
+                    history,
+                    mpath,
+                    render_registries_manifest(default_write, remaining),
+                    action="registry-remove",
+                )
+                catalog = load_catalog(catalog_link_path, home_dir=home_dir)
+                clients = _active_clients(catalog, cli_clients)
+                store = Store(catalog)
+                summary = sync_store_and_global(catalog, clients, store, history, force=force, action="registry-remove-build")
+                if json_mode:
+                    print(
+                        json.dumps({"ok": True, "action": "registry-remove", "removed": rm_name, "build": summary}, indent=2),
+                        file=out,
+                    )
+                else:
+                    print(f"✓ Removed registry {rm_name!r} from {mpath}.", file=out)
+                return 0
+
+            if reg_act == "use":
+                src_spec = getattr(ns, "target", None) or getattr(ns, "source", None)
                 gh_spec = getattr(ns, "github", None)
                 use_loc = bool(getattr(ns, "use_local", False))
                 if not src_spec and not gh_spec and not use_loc:
                     raise ConfigError(
                         f"Specify a target for `{CLI_NAME} registry use`: `<local-dir>`, `--local`, or `--github <owner>/<repo>`."
                     )
+                if mpath.is_file():
+                    if not force:
+                        raise OwnershipConflictError(
+                            f"Multi-registry manifest {mpath} is active; use `{CLI_NAME} registry add/remove` or pass --force to switch back to a single registry."
+                        )
+                    _commit_single_file_edit(history, mpath, "", action="registry-use-single")
                 registry_dir, _, reg_mode, _ = _activate_registry_source(
                     home_dir=home_dir,
                     catalog_link_path=catalog_link_path,
@@ -1059,18 +1304,42 @@ def run_cli(
                 return 0
 
             if reg_act == "pull":
+                only_name = getattr(ns, "target", None)
                 info = _describe_registry(home_dir, catalog_link_path)
                 if not info["exists"]:
                     raise ConfigError(f"Catalog not initialized yet; run `{CLI_NAME} init`.")
-                reg_dir = Path(info["registry_dir"])
-                remote = info["git_remote"]
-                if not remote:
-                    raise ConfigError(f"Active registry at {reg_dir} is local-only (no git remote configured).")
-                if git_is_dirty(reg_dir) and not force:
-                    raise OwnershipConflictError(
-                        f"Registry at {reg_dir} has uncommitted local changes; commit or stash them before pulling."
-                    )
-                clone_or_pull_git_repo(remote, reg_dir, update=True)
+                pulled_regs: list[str] = []
+                if info["multi_registry"]:
+                    specs = resolve_registry_specs(catalog_link_path, home_dir)
+                    if only_name and not any(s.name == only_name for s in specs):
+                        avail = ", ".join(s.name for s in specs)
+                        raise ConfigError(f"Unknown registry {only_name!r} (configured: {avail}).")
+                    for sp in specs:
+                        if only_name and sp.name != only_name:
+                            continue
+                        rem = git_remote_origin(sp.root_dir) if sp.root_dir.is_dir() else sp.git_url
+                        if not rem:
+                            if only_name:
+                                raise ConfigError(f"Registry {sp.name!r} at {sp.root_dir} is local-only (no git remote).")
+                            continue
+                        if sp.root_dir.is_dir() and git_is_dirty(sp.root_dir) and not force:
+                            raise OwnershipConflictError(
+                                f"Registry {sp.name!r} at {sp.root_dir} has uncommitted local changes; commit or stash them before pulling."
+                            )
+                        clone_or_pull_git_repo(rem, sp.root_dir, update=True)
+                        pulled_regs.append(sp.name)
+                else:
+                    reg_dir = Path(info["registry_dir"])
+                    remote = info["git_remote"]
+                    if not remote:
+                        raise ConfigError(f"Active registry at {reg_dir} is local-only (no git remote configured).")
+                    if git_is_dirty(reg_dir) and not force:
+                        raise OwnershipConflictError(
+                            f"Registry at {reg_dir} has uncommitted local changes; commit or stash them before pulling."
+                        )
+                    clone_or_pull_git_repo(remote, reg_dir, update=True)
+                    pulled_regs.append("default")
+
                 catalog = load_catalog(catalog_link_path, home_dir=home_dir)
                 clients = _active_clients(catalog, cli_clients)
                 active_profs = discover_active_profiles(catalog, home_dir)
@@ -1083,8 +1352,9 @@ def run_cli(
                             {
                                 "ok": True,
                                 "action": "registry-pull",
-                                "registry_dir": str(reg_dir),
-                                "git_remote": remote,
+                                "registry_dir": info["registry_dir"],
+                                "git_remote": info["git_remote"],
+                                "pulled_registries": pulled_regs,
                                 "fetched_sources": fetched_sources,
                                 "build": summary,
                             },
@@ -1094,7 +1364,7 @@ def run_cli(
                         file=out,
                     )
                 else:
-                    print(f"✓ Pulled registry updates from {remote} and synchronized Store.", file=out)
+                    print(f"✓ Pulled registry updates ({', '.join(pulled_regs) or 'none'}) and synchronized Store.", file=out)
                 return 0
 
         if cmd == "register":
@@ -1116,21 +1386,43 @@ def run_cli(
             if ns.tags:
                 spec["tags"] = [t.lstrip("#") for t in ns.tags if t.lstrip("#")]
 
-            real_cat_file = catalog_link_path.resolve() if catalog_link_path.exists() else catalog_link_path
-            cur_cat = real_cat_file.read_text(encoding="utf-8") if real_cat_file.is_file() else ""
-            new_cat = append_catalog_mcp_text(cur_cat, name=ns.name, spec=spec, variant=ns.variant)
-            tmp_check = real_cat_file.parent / f".check-{real_cat_file.name}"
-            real_cat_file.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                tmp_check.write_text(new_cat, encoding="utf-8")
-                load_catalog(tmp_check, home_dir=home_dir)
-            finally:
-                tmp_check.unlink(missing_ok=True)
+            target_reg_arg = getattr(ns, "target_registry", None)
+            mpath = registries_manifest_path(home_dir)
+            if mpath.is_file() or catalog_link_path.is_file():
+                existing_cat = load_catalog(catalog_link_path, home_dir=home_dir)
+                chosen_reg = existing_cat.default_write_registry(target_reg_arg)
+                real_cat_file = chosen_reg.catalog_path.resolve()
+                cur_cat = real_cat_file.read_text(encoding="utf-8") if real_cat_file.is_file() else ""
+                new_cat = append_catalog_mcp_text(cur_cat, name=ns.name, spec=spec, variant=ns.variant)
+                load_catalog(catalog_link_path, home_dir=home_dir, file_overrides={real_cat_file: new_cat})
+                reg_label = chosen_reg.name
+            else:
+                if target_reg_arg:
+                    raise ConfigError(f"Registry {target_reg_arg!r} not found (catalog not initialized yet).")
+                real_cat_file = catalog_link_path.resolve() if catalog_link_path.exists() else catalog_link_path
+                cur_cat = real_cat_file.read_text(encoding="utf-8") if real_cat_file.is_file() else ""
+                new_cat = append_catalog_mcp_text(cur_cat, name=ns.name, spec=spec, variant=ns.variant)
+                tmp_check = real_cat_file.parent / f".check-{real_cat_file.name}"
+                real_cat_file.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    tmp_check.write_text(new_cat, encoding="utf-8")
+                    load_catalog(tmp_check, home_dir=home_dir)
+                finally:
+                    tmp_check.unlink(missing_ok=True)
+                reg_label = "default"
+
             hid = _commit_single_file_edit(history, real_cat_file, new_cat, action="register")
             if json_mode:
                 print(
                     json.dumps(
-                        {"ok": True, "action": "register", "name": ns.name, "catalog": str(real_cat_file), "history_id": hid},
+                        {
+                            "ok": True,
+                            "action": "register",
+                            "name": ns.name,
+                            "registry": reg_label,
+                            "catalog": str(real_cat_file),
+                            "history_id": hid,
+                        },
                         indent=2,
                     ),
                     file=out,
@@ -1159,19 +1451,25 @@ def run_cli(
         if cmd == "build":
             pull = bool(getattr(ns, "pull", False))
             force = bool(getattr(ns, "force", False))
-            pulled_registry = False
-            managed_reg = (home_dir / STATE_DIR_NAME / "registry").resolve()
-            if pull and catalog.registry_dir == managed_reg:
-                reg_remote = git_remote_origin(managed_reg)
-                if reg_remote and not git_is_dirty(managed_reg):
-                    pulled_registry = clone_or_pull_git_repo(reg_remote, managed_reg, update=True)
-                    if pulled_registry:
-                        catalog = load_catalog(catalog_link_path, home_dir=home_dir)
-                        clients = _active_clients(catalog, cli_clients)
+            pulled_reg_names: list[str] = []
+            managed_single = (home_dir / STATE_DIR_NAME / "registry").resolve()
+            managed_multi = (home_dir / STATE_DIR_NAME / "registries").resolve()
+            if pull:
+                for rspec in catalog.registries:
+                    is_managed_clone = rspec.root_dir == managed_single or rspec.root_dir.is_relative_to(managed_multi)
+                    if not is_managed_clone:
+                        continue
+                    reg_remote = git_remote_origin(rspec.root_dir)
+                    if reg_remote and not git_is_dirty(rspec.root_dir):
+                        if clone_or_pull_git_repo(reg_remote, rspec.root_dir, update=True):
+                            pulled_reg_names.append("registry" if rspec.name == "default" else f"registry:{rspec.name}")
+                if pulled_reg_names:
+                    catalog = load_catalog(catalog_link_path, home_dir=home_dir)
+                    clients = _active_clients(catalog, cli_clients)
             active_profs = discover_active_profiles(catalog, home_dir)
             catalog, fetched_sources = ensure_sources_for_profiles(catalog, active_profs, pull_updates=pull)
-            if pulled_registry:
-                fetched_sources = ["registry", *fetched_sources]
+            if pulled_reg_names:
+                fetched_sources = [*pulled_reg_names, *fetched_sources]
             store = Store(catalog)
             summary = sync_store_and_global(catalog, clients, store, history, force=force, action="build")
             if json_mode:
@@ -1318,7 +1616,7 @@ def run_cli(
                         home_dir=home_dir,
                         scope=home_dir,
                         ops=g_ops,
-                        input_files=[catalog.catalog_path.resolve(), *base_prof.layer_files],
+                        input_files=[*catalog.input_files, *base_prof.layer_files],
                         force=True,
                     )
                     g_sync[cl] = not gp.has_changes
@@ -1380,9 +1678,30 @@ def run_cli(
             prof = resolve_profile(catalog, target_dir)
             grp, key, item = _find_item_for_why(catalog, prof, ns.key)
             runtime_info = None
-            if grp == "mcp" and item.enabled and item.variant:
-                vspec = catalog.mcp[key].variants[item.variant]
-                runtime_info = store.resolve_mcp_runtime(vspec)
+            origin_reg = "default"
+            overridden_regs: tuple[str, ...] = ()
+            if grp == "mcp" and key in catalog.mcp:
+                m_entry = catalog.mcp[key]
+                v_pick = (
+                    m_entry.variants[item.variant]
+                    if (item.variant and item.variant in m_entry.variants)
+                    else m_entry.variants[m_entry.default_variant or next(iter(m_entry.variants))]
+                )
+                origin_reg = v_pick.origin_registry
+                overridden_regs = v_pick.overridden_registries
+                if item.enabled and item.variant:
+                    runtime_info = store.resolve_mcp_runtime(v_pick)
+            elif grp == "rules" and key in catalog.rules:
+                r_pick = catalog.rules[key].get_variant(item.variant)
+                origin_reg = r_pick.origin_registry
+                overridden_regs = r_pick.overridden_registries
+            elif grp == "plugins" and key in catalog.plugins_by_name:
+                provs = catalog.plugins_by_name[key]
+                pspec = next((p for p in provs if p.marketplace == item.variant), provs[0])
+                origin_reg = pspec.origin_registry
+            elif grp == "skills" and key in catalog.skills:
+                origin_reg = catalog.skills[key].origin_registry
+
             payload = {
                 "ok": True,
                 "action": "why",
@@ -1391,6 +1710,8 @@ def run_cli(
                 "enabled": item.enabled,
                 "variant": item.variant,
                 "via_plugin": item.via_plugin,
+                "registry": origin_reg,
+                "overridden_registries": list(overridden_regs),
                 "tags": list(item.tags),
                 "runtime": runtime_info,
                 "steps": [
@@ -1408,8 +1729,12 @@ def run_cli(
             else:
                 st_label = "ENABLED" if item.enabled else "DISABLED"
                 v_label = f" (variant: @{item.variant})" if item.variant and item.variant != "default" else ""
+                r_label = ""
+                if len(catalog.registries) > 1 or origin_reg != "default":
+                    ov_s = f", overrides: {', '.join(overridden_regs)}" if overridden_regs else ""
+                    r_label = f"  {{registry: {origin_reg}{ov_s}}}"
                 t_label = ("  [" + " ".join(f"#{t}" for t in item.tags) + "]") if item.tags else ""
-                print(f"{grp}.{key}: {st_label}{v_label}{t_label}", file=out)
+                print(f"{grp}.{key}: {st_label}{v_label}{r_label}{t_label}", file=out)
                 if not item.steps:
                     print(f"  • not mentioned in any {CONFIG_FILENAME} layer (disabled by default)", file=out)
                 for s in item.steps:
@@ -1619,6 +1944,14 @@ def run_cli(
                                 "message": f"Skill {sk_key} mentions MCP {hint_srv!r} in allowed-tools but has no [deps] entry.",
                             }
                         )
+
+            # Check broken `@./...` imports or relative Markdown links in rules
+            rule_ref_warns = catalog.validate_rule_references()
+            if rule_ref_warns:
+                for rw in rule_ref_warns:
+                    checks.append({"level": "warn", "area": "rules", "message": rw})
+            else:
+                checks.append({"level": "ok", "area": "rules", "message": "All rule file references and @imports are valid."})
 
             # Check global ~/.config/git/ignore
             git_ign = home_dir / ".config" / "git" / "ignore"

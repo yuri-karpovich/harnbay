@@ -10,6 +10,7 @@ STATE_DIR_NAME = ".harnbay"
 CONFIG_FILENAME = ".harnbay.toml"
 INDEX_FILENAME = "catalog.index.json"
 LOCAL_CATALOG_FILENAME = "catalog.local.toml"
+REGISTRIES_FILENAME = "registries.toml"
 
 VALID_CLIENTS = ("agy", "codex", "claude")
 VALID_SECTIONS = ("plugins", "mcp", "skills", "rules")
@@ -44,6 +45,19 @@ class OwnershipConflictError(HarnbayError):
 
 
 @dataclass(frozen=True)
+class RegistrySpec:
+    name: str
+    priority: int
+    root_dir: Path
+    catalog_path: Path
+    index_path: Path
+    mode: str  # "local" | "github" | "git"
+    git_url: str | None = None
+    local_path: str | None = None
+    is_default_write: bool = False
+
+
+@dataclass(frozen=True)
 class PolicySpec:
     exclusive_tags: tuple[str, ...] = ()
     conflicts: tuple[tuple[str, str], ...] = ()
@@ -58,6 +72,8 @@ class RunnerSpec:
     args: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     auto_rule: str | None = None
+    origin_registry: str = "default"
+    overridden_registries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,6 +92,8 @@ class McpVariantSpec:
     auto_rule: str | None = None
     via_label: str = "local"
     origin_plugin: str | None = None
+    origin_registry: str = "default"
+    overridden_registries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,15 +116,31 @@ class SkillSpec:
     allowed_mcp_hints: tuple[str, ...] = ()
     escapes_skill_dir: bool = False
     fetched: bool = True
+    origin_registry: str = "default"
 
 
 @dataclass(frozen=True)
-class RuleSpec:
-    name: str
+class RuleVariantSpec:
+    rule_name: str
+    variant: str
     path: Path
     tags: tuple[str, ...] = ()
     order: int = 0
     fetched: bool = True
+    origin_registry: str = "default"
+    overridden_registries: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RuleEntry:
+    name: str
+    variants: dict[str, RuleVariantSpec]
+    default_variant: str | None = None
+    order: int = 0
+
+    def get_variant(self, variant: str | None = None) -> RuleVariantSpec:
+        vname = variant or self.default_variant or next(iter(self.variants))
+        return self.variants[vname]
 
 
 @dataclass(frozen=True)
@@ -119,6 +153,8 @@ class MarketplaceSource:
     pick: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     fetched: bool = True
+    origin_registry: str = "default"
+    overridden_registries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,6 +174,7 @@ class PluginSpec:
     agy_hook_script: Path | None = None
     tags: tuple[str, ...] = ()
     fetched: bool = True
+    origin_registry: str = "default"
 
 
 @dataclass(frozen=True)

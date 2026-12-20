@@ -13,6 +13,7 @@ from .base import (
     Capabilities,
     Diagnostic,
     bundled_servers_for_whole_plugins,
+    select_active_rule_pairs,
     select_extra_rules,
     select_project_mcps,
     select_standalone_skills,
@@ -210,7 +211,7 @@ class CodexDriver:
 
     def plan_global(self, catalog: Catalog, base_profile: ResolvedProfile, store: Store) -> list[FileOp]:
         codex_root = catalog.home_dir / ".codex"
-        active_rules = [r for r, item in base_profile.rules.items() if item.enabled]
+        active_rules = select_active_rule_pairs(base_profile)
         agents_md = catalog.render_rules_markdown(
             active_rules,
             include_base=True,

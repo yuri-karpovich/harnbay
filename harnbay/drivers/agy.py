@@ -12,8 +12,10 @@ from .base import (
     Capabilities,
     Diagnostic,
     bundled_servers_for_whole_plugins,
+    select_active_rule_pairs,
     select_extra_rules,
     select_project_mcps,
+    select_rule_symlinks,
     select_standalone_skills,
 )
 
@@ -33,7 +35,7 @@ class AgyDriver:
 
     def plan_global(self, catalog: Catalog, base_profile: ResolvedProfile, store: Store) -> list[FileOp]:
         agy_root = catalog.home_dir / ".gemini" / "config"
-        active_rules = [r for r, item in base_profile.rules.items() if item.enabled]
+        active_rules = select_active_rule_pairs(base_profile)
         agents_md = catalog.render_rules_markdown(
             active_rules,
             include_base=True,
@@ -143,16 +145,19 @@ class AgyDriver:
             )
         )
 
-        # 5. Project-specific extra rules via .agents/rules/harnbay.md
+        # 5. Project-specific extra / variant rules via namespaced symlinks in .agents/rules/
+        # (prefixed with `harnbay--` so repo-committed `.agents/rules/*.md` files never collide)
         extra_rules = select_extra_rules(profile, base_profile)
-        rules_md = catalog.render_rules_markdown(extra_rules, include_base=False) if extra_rules else ""
+        rules_dir = agents_dir / "rules"
+        rule_links = select_rule_symlinks(
+            catalog, extra_rules, store, prefix=f"{APP_NAME}--", target_dir=rules_dir
+        )
         ops.append(
             FileOp(
-                kind="text_block",
-                path=agents_dir / "rules" / f"{APP_NAME}.md",
+                kind="symlink_dir",
+                path=rules_dir,
                 client="agy",
-                payload=rules_md,
-                comment_style="markdown",
+                payload=rule_links,
             )
         )
         return ops
