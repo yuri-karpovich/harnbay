@@ -24,7 +24,7 @@ Using more than one AI coding tool across dozens of repositories quickly runs in
 
 1. **Registry (`~/.harnbay/catalog.toml`)** — your catalog of MCP servers (including `@variants`), plugin marketplaces, rules, dependencies, and tag guardrails. Works **locally by default**, and can optionally live in a private GitHub repository to sync multiple machines.
 2. **Cascading `.harnbay.toml` layers** — placed at `~`, folder groups (`~/projects/work`, `~/projects/oss`), or individual repositories. Child folders inherit parent settings and override only what differs using `true`, `false`, or `"@variant"`.
-3. **Drivers + Safe Reconciler (`hb up` / `hb tui`)** — compiles the resolved profile into native configs for each AI client, isolates secrets per MCP server, protects manual edits via SHA-256 ownership tracking, and records reversible history snapshots (`hb undo`).
+3. **Drivers + Safe Reconciler (`hb` / `hb up`)** — compiles the resolved profile into native configs for each AI client, isolates secrets per MCP server, protects manual edits via SHA-256 ownership tracking, and records reversible history snapshots (`hb undo`).
 
 ```text
 ~/.harnbay.toml                      # Global base: context7, code-review, git rules
@@ -57,12 +57,36 @@ No shell commands or secrets are allowed inside project `.harnbay.toml` files �
 
 ## What It Looks Like
 
-### Instant Project Topology (`hb`)
+### Interactive Terminal UI (`hb`)
 
-Drop into any project folder and run `hb` to see which layers contributed to the environment, whether client configs are in sync, and where every active MCP server routes:
+Run `hb` in any folder to open the interactive TUI — toggle plugins, individual skills, MCP `@variants`, and rules, see unapplied draft edits highlighted in Amber/Yellow before pressing `[P] Apply`, switch across parent/child `.harnbay.toml` layers (`[` / `]`), promote or push down settings (`m`), and read syntax-highlighted `SKILL.md` / rule / TOML previews side-by-side:
 
 ```text
-$ hb
+ LAYERS  [ 1: GLOBAL (~) ] ──▶ [ 2: GROUP (acme) ] ──▶  ● 3: PROJECT (billing) *   [[/]] layer · [g] Studio
+ PROJECT MODE: PROJECT (billing) · File: ~/projects/acme/billing/.harnbay.toml · ★ 1 unapplied ([P] Apply)
+────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z/Z] Fold  [Tab] Split              Filter:All
+────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ▼ 1: Plugins (5 active)                       │ mcp.postgres  [ON (@acme-staging)]  (✎ native)  [★ UNAPPLIED]
+    ▼ ● issue-tracker @team-plugins       acme  │ In PROJECT (billing): '@acme-staging'
+      • ● triage-ticket                         │ registry: work · variants: @acme/@acme-staging/@local
+    ▶ ● context7 @official                   ~  │ Origin: ~/projects/acme/billing/.harnbay.toml='@acme-staging'
+    ▶ ● pr-review @team-plugins              ~  │ ── Preview (14 lines) · [J/K] scroll · [Tab] layout · [o] edit
+ *▼ 2: Standalone MCP (2 active)                │ Variant @acme-staging:
+    ▼ ● github (@acme)                    acme  │   Registry  : work
+      • ● @acme                           acme  │   Transport : stdio (runner:devbox-ssh)
+      • ○ @personal                             │   Command   : ~/.config/mcp/devbox-ssh.sh postgres-stg
+ *  ▼ ● postgres (@acme-staging)      ● Here *  │   Tags      : #acme #ssh
+```
+
+Press `[g]` inside the TUI (or run `hb registry tui`) to switch to **Registry Studio** — browse plugins grouped by marketplace (including `Available in marketplace` plugins not yet added to your registry), add/remove marketplace plugins in your registry with `[i]`, and create or edit native rules, MCPs, `#tags`, and target drivers.
+
+### Instant Project Topology (`hb status`)
+
+Run `hb status` (or pipe `hb | cat` / `hb --json`) to inspect which layers contributed to the environment, whether client configs are in sync, and where every active MCP server routes:
+
+```text
+$ hb status
 PROJECT : ~/projects/acme/billing
 BASE    : ~/.harnbay.toml (4 plugins, 2 mcp, 3 rules hidden · `hb status --all` to expand)
 SYNC    : ✓ agy   ✓ codex (trusted)
@@ -88,28 +112,6 @@ SESSION TOPOLOGY & ROUTES (4 MCP: 1 local · 3 runner:devbox-ssh)
                                         └────────────────────────────────────────────────┘
 ```
 
-### Interactive Terminal UI (`hb tui`)
-
-Run `hb tui` to toggle tools, cycle `@variants`, switch across parent/child `.harnbay.toml` layers (`[` / `]`), promote or push down settings (`m`), and read live `SKILL.md` / rule previews without leaving the terminal:
-
-```text
- LAYERS  [ 1: GLOBAL (~) ] ──▶ [ 2: GROUP (acme) ] ──▶  ● 3: PROJECT (billing)     [[ / ]] switch layer
- ACTIVE: PROJECT (billing)  ·  File: ~/projects/acme/billing/.harnbay.toml  (local project scope)
-────────────────────────────────────────────────────────────────────────────────────────────────────────
-  1:MCP (4/9)   2:Plugins (5/11)   3:Skills (12/24)   4:Rules (5/8)                    Filter:All
-────────────────────────────────────────────────────────────────────────────────────────────────────────
-  [ON ] context7              Global (~)     │ mcp.postgres  [ON (@acme-staging)]
- *[ON ] github @acme          Group (acme)   │ In PROJECT (billing): '@acme-staging'
-  [off] notebook-lm           Off            │ variants: @acme/@acme-staging/@local · tags: #acme #ssh
- *[ON ] postgres @acme-stagi… ● Here         │ Origin: ~/projects/acme/billing/.harnbay.toml='@acme-...'
-                                             │ ── Preview (14 lines) · [J/K] scroll · [o] edit ─────────
-                                             │ Variant @acme-staging:
-                                             │   Transport : stdio (runner:devbox-ssh)
-                                             │   Command   : ~/.config/mcp/devbox-ssh.sh postgres-stg
-────────────────────────────────────────────────────────────────────────────────────────────────────────
- [Space] Toggle  [m] Move  [[/]] Layer  [o] Edit  [J/K] Scroll  [S] Diagram  [v] Diff  [P] Apply  [Q]
-```
-
 ---
 
 ## Features
@@ -119,11 +121,11 @@ Run `hb tui` to toggle tools, cycle `@variants`, switch across parent/child `.ha
 - **Canonical rule overlays & `@./...` imports** — links active rules under canonical `<rule>.md` filenames inside `.claude/rules/` and `.agents/rules/` (preserving Claude Code `paths:` frontmatter and `./references/...` links without custom syntax), while expanding standard `@./path.md` imports for single-file clients like Codex.
 - **Composable multi-registry layering (`registries.toml`)** — layer multiple independent catalogs (e.g. `core` priority 10, `work` priority 20, `personal` priority 30) via `hb registry add`. Registries add `@variants` to shared MCPs/rules without clobbering each other, higher priority wins on exact collisions, and work laptops never need to clone personal registries.
 - **Multi-client drivers with per-skill target routing** — compiles one profile into native files for **Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, and **Claude Code (`claude`)** simultaneously, including partial plugin decomposition and per-skill client filtering (`[compat.skill_targets]` / `hb registry targets`, e.g. loading an `"ask-codex"` skill only in `agy` and `claude`, never inside `codex` itself).
-- **Interactive unified-tree TUI (`hb tui` & `hb registry tui`)** — hierarchical tree view (`Marketplaces -> Plugins -> child Skills & MCPs`, `MCP -> @variants`, `Rules -> @variants`), word-wrapped live preview, `$VISUAL`/`$EDITOR` integration (`o` jumping straight to `+<line>` with post-save TOML validation), `#tag` search, `[` / `]` layer switching, and **Registry Studio** (`g`) for authoring native rules, MCPs, and `#tags` while keeping external marketplace plugins strictly `🔒 read-only`.
+- **Interactive multi-color TUI (`hb` & `hb registry tui`)** — running `hb` opens a streamlined hierarchical tree (`Plugins -> Skills & bundled MCPs`, `Standalone MCP -> @variants`, `Rules -> @variants`) with color-coded `@marketplace` origin badges, Amber/Yellow highlighting for unapplied pending changes, adaptive Split/Stacked layouts (`Tab`), syntax-highlighted Markdown/JSON/TOML previews, layout-agnostic hotkeys (shortcuts work seamlessly even in non-Latin keyboard layouts), `$VISUAL`/`$EDITOR` integration (`o` jumping to `+<line>` with post-save TOML validation), and **Registry Studio** (`g`) for browsing all marketplace plugins (`[i]` to add/remove in registry) and authoring native rules & MCPs while keeping external marketplace files strictly read-only.
 - **Strict per-MCP secret isolation** — generates `0700` wrapper launchers in `~/.harnbay/store/launchers/` that export *only* the exact environment variables declared by that specific MCP server (with optional `env_map` renaming), rather than dumping your entire secrets file into every subprocess.
 - **Declarative tag policies & dependencies** — prevent incompatible tool combinations (`exclusive_tags = ["corp", "personal"]`, `conflicts = [["nda", "cloud-ai"]]`, `tag_paths` directory allow/deny globs) and declare `[deps]` (`requires` / `recommends`) with interactive auto-installation.
 - **Local-first + GitHub portable registries** — works locally out of the box (`hb init`), or syncs your catalog across laptops via a private GitHub repo (`hb init --github <owner>/<repo>`).
-- **Lazy on-demand marketplace cloning** — `catalog.index.json` lets `hb list`, `hb status`, and `hb tui` browse every plugin and skill offline immediately; `hb` runs `git clone --depth 1` **only** for marketplaces that have at least one enabled item on the current machine.
+- **Lazy on-demand marketplace cloning** — `catalog.index.json` lets `hb`, `hb list`, and `hb status` browse every plugin and skill offline immediately; `hb` runs `git clone --depth 1` **only** for marketplaces that have at least one enabled item on the current machine.
 - **Safe reconciler & undo history** — tracks SHA-256 checksums of managed keys/blocks, refuses to clobber manual edits or Git-tracked files, never auto-grants Codex folder trust, and stores atomic `before/after` snapshots in `~/.harnbay/history/` for one-command `hb undo` / `hb restore`.
 
 ---
@@ -195,13 +197,11 @@ hb register github --variant work \
 ```bash
 cd ~/projects/my-app
 
-# Configure via CLI...
+# Launch the interactive TUI (toggle items with Space, press P to Save & Apply)...
+hb
+
+# ...or configure scriptably via CLI:
 hb set mcp.github=@personal mcp.brave-search=on
-
-# ...or interactively in the TUI
-hb tui
-
-# Preview generated client file diffs and apply
 hb diff
 hb up
 ```
@@ -209,7 +209,7 @@ hb up
 ### 4. Inspect Provenance Anytime
 
 ```bash
-hb              # ASCII layer cascade & MCP routing diagram
+hb status       # ASCII layer cascade & MCP routing diagram
 hb why github   # Show every layer that touched `mcp.github` + resolved command
 hb show github  # Preview definition
 hb undo         # Revert the last write operation in this folder
@@ -288,7 +288,7 @@ tags = ["personal"]
 [sources.marketplaces]
 team-plugins = { git = "git@github.com:acme/claude-plugins.git", tags = ["work"] }
 revdiff      = { git = "https://github.com/umputun/revdiff.git" }
-official     = { git = "https://github.com/anthropics/claude-plugins-official.git", pick = ["context7"] }
+official     = { git = "https://github.com/anthropics/claude-plugins-official.git", include = ["context7"] }
 
 [runners.devbox]
 tags      = ["work", "ssh"]
@@ -328,10 +328,11 @@ recommends = ["mcp.github"]
 
 | Command | Description |
 |---|---|
-| `hb` / `hb status [--all]` | Render ASCII layer inheritance tree, sync status, and MCP routing diagram |
-| `hb tui` | Launch interactive hierarchical Project TUI (`g` switches to Registry Studio) |
-| `hb registry tui [<reg>]` | Launch interactive Registry Studio (`✎` native editable vs `🔒` marketplace read-only) |
-| `hb registry tree [<reg>]` | Print hierarchical registry tree of plugins, skills, MCPs, rules, and configs |
+| `hb` / `hb tui` | Launch interactive hierarchical Project TUI (`g` switches to Registry Studio; falls back to `hb status` when piped or with `--json`) |
+| `hb status [--all]` | Render ASCII layer inheritance tree, sync status, and MCP routing diagram |
+| `hb registry tui [<reg>]` | Launch interactive Registry Studio (`✎` native editable vs `◈` marketplace read-only) |
+| `hb registry tree [<reg>] [--all-plugins]` | Print hierarchical registry tree of plugins, skills, MCPs, rules, and configs |
+| `hb registry include <mp> <+pl\|~pl\|all>` | Add or remove marketplace plugins in a registry's `catalog.toml` (alias: `pick`) |
 | `hb registry new-rule <name>[@var] [--registry R]` | Create a native Markdown rule (or `@variant`) in a registry |
 | `hb registry tag <item> <tags> [--registry R]` | Set `#tags` on a native rule/MCP or override `[tags.*]` on a plugin/skill |
 | `hb registry targets <item> <drivers\|all> [--registry R]` | Restrict a skill or plugin to specific client drivers (`agy`, `codex`, `claude`) |
@@ -366,7 +367,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.3.1.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.4.1.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 

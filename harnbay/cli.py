@@ -766,7 +766,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog=CLI_NAME,
-        description=f"{APP_NAME}: declarative cascading per-project AI harness manager.",
+        description=(
+            f"{APP_NAME}: declarative cascading per-project AI harness manager. "
+            f"Run `{CLI_NAME}` with no arguments to open the interactive TUI (or `{CLI_NAME} status` for the ASCII diagram)."
+        ),
         parents=[common],
     )
     parser.add_argument("-V", "--version", action="version", version=f"{APP_NAME} {__version__}")
@@ -895,7 +898,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prune.add_argument("--keep", type=int, required=True, help="Number of most recent snapshots to keep")
 
     sub.add_parser("doctor", parents=[common], help="Run environment, secret, git-ignore, and client diagnostics")
-    sub.add_parser("tui", parents=[common], help="Open interactive terminal UI for current folder")
+    sub.add_parser("tui", parents=[common], help=f"Open interactive terminal UI (default when running `{CLI_NAME}` in a TTY)")
     return parser
 
 
@@ -912,7 +915,6 @@ def run_cli(
     parser = _build_parser()
     ns = parser.parse_args(argv)
 
-    cmd = ns.command or "status"
     json_mode = bool(getattr(ns, "json", False))
     home_dir = Path(getattr(ns, "home", Path.home())).expanduser().resolve()
     default_dir = home_dir if hasattr(ns, "home") and not hasattr(ns, "dir") else Path.cwd()
@@ -929,6 +931,7 @@ def run_cli(
         if interactive_override is not None
         else (not json_mode and sys.stdin.isatty() and sys.stdout.isatty())
     )
+    cmd = ns.command or ("tui" if is_tty else "status")
 
     history = HistoryManager(home_dir)
 

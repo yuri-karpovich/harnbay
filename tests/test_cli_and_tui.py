@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from harnbay.catalog import load_catalog
 from harnbay.cli import run_cli
@@ -64,6 +65,13 @@ class CliAndTuiTests(unittest.TestCase):
         self.assertIn("⚠ drift", diag)
         self.assertIn("github ──▶ @corp", diag)
         self.assertIn("runner:remote-box", diag)
+
+        # Bare `hb` in an interactive TTY opens the TUI directly (no `tui` subcommand required)
+        with patch("harnbay.tui.run_curses_tui", return_value=0) as mock_curses:
+            rc_tui, _, err_tui = self._run(["-C", str(proj)], interactive=True)
+            self.assertEqual(rc_tui, 0, err_tui)
+            mock_curses.assert_called_once()
+            self.assertEqual(mock_curses.call_args[0][0].active_dir, proj.resolve())
 
         rc, _, err = self._run(["-C", str(proj), "up"])
         self.assertEqual(rc, 0, err)

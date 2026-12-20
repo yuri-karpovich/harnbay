@@ -113,7 +113,7 @@ class PortabilityAndPurityTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(proc.stdout.strip(), "harnbay 0.4.0")
+        self.assertEqual(proc.stdout.strip(), "harnbay 0.4.1")
 
     def test_init_lazy_on_demand_cloning_symlink_register_and_local_catalog_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
