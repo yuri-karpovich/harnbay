@@ -119,7 +119,7 @@ Run `hb tui` to toggle tools, cycle `@variants`, switch across parent/child `.ha
 - **Canonical rule overlays & `@./...` imports** — links active rules under canonical `<rule>.md` filenames inside `.claude/rules/` and `.agents/rules/` (preserving Claude Code `paths:` frontmatter and `./references/...` links without custom syntax), while expanding standard `@./path.md` imports for single-file clients like Codex.
 - **Composable multi-registry layering (`registries.toml`)** — layer multiple independent catalogs (e.g. `core` priority 10, `work` priority 20, `personal` priority 30) via `hb registry add`. Registries add `@variants` to shared MCPs/rules without clobbering each other, higher priority wins on exact collisions, and work laptops never need to clone personal registries.
 - **Multi-client drivers** — compiles one profile into native files for **Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, and **Claude Code (`claude`)** simultaneously, including partial plugin decomposition when you disable a single skill inside a larger plugin.
-- **Interactive two-pane TUI (`hb tui`)** — word-wrapped live Markdown/TOML preview, `$VISUAL`/`$EDITOR` integration (`o`), `#tag` search, `[` / `]` layer switching with blast-radius warnings, and `m` to promote keys up to a parent layer or push them down into selected child repositories.
+- **Interactive unified-tree TUI (`hb tui` & `hb registry tui`)** — hierarchical tree view (`Marketplaces -> Plugins -> child Skills & MCPs`, `MCP -> @variants`, `Rules -> @variants`), word-wrapped live preview, `$VISUAL`/`$EDITOR` integration (`o` jumping straight to `+<line>` with post-save TOML validation), `#tag` search, `[` / `]` layer switching, and **Registry Studio** (`g`) for authoring native rules, MCPs, and `#tags` while keeping external marketplace plugins strictly `🔒 read-only`.
 - **Strict per-MCP secret isolation** — generates `0700` wrapper launchers in `~/.harnbay/store/launchers/` that export *only* the exact environment variables declared by that specific MCP server (with optional `env_map` renaming), rather than dumping your entire secrets file into every subprocess.
 - **Declarative tag policies & dependencies** — prevent incompatible tool combinations (`exclusive_tags = ["corp", "personal"]`, `conflicts = [["nda", "cloud-ai"]]`, `tag_paths` directory allow/deny globs) and declare `[deps]` (`requires` / `recommends`) with interactive auto-installation.
 - **Local-first + GitHub portable registries** — works locally out of the box (`hb init`), or syncs your catalog across laptops via a private GitHub repo (`hb init --github <owner>/<repo>`).
@@ -329,7 +329,13 @@ recommends = ["mcp.github"]
 | Command | Description |
 |---|---|
 | `hb` / `hb status [--all]` | Render ASCII layer inheritance tree, sync status, and MCP routing diagram |
-| `hb tui` | Launch interactive two-pane terminal UI |
+| `hb tui` | Launch interactive hierarchical Project TUI (`g` switches to Registry Studio) |
+| `hb registry tui [<reg>]` | Launch interactive Registry Studio (`✎` native editable vs `🔒` marketplace read-only) |
+| `hb registry tree [<reg>]` | Print hierarchical registry tree of plugins, skills, MCPs, rules, and configs |
+| `hb registry new-rule <name>[@var] [--registry R]` | Create a native Markdown rule (or `@variant`) in a registry |
+| `hb registry tag <item> <tags> [--registry R]` | Set `#tags` on a native rule/MCP or override `[tags.*]` on a plugin/skill |
+| `hb registry mv <item> --to <reg>` | Move a native rule (with its `.md` file) or MCP definition to another registry |
+| `hb registry rm <item> [--clean-refs]` | Safely delete a native rule or MCP after checking `.harnbay.toml` references |
 | `hb list [mcp\|plugins\|skills\|rules] [--enabled\|--available] [--tag T]` | List catalog items and their effective state in the current folder |
 | `hb why <key>` | Explain layer-by-layer provenance and resolved runtime command/URL |
 | `hb show <key>` | Print `SKILL.md`, rule markdown, plugin manifest, or MCP definition |
@@ -359,7 +365,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.2.0.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.3.0.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 

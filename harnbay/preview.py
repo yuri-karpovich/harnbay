@@ -169,12 +169,24 @@ def resolve_item_source(
     return None, "(No preview available)"
 
 
-def resolve_editor_command(file_path: Path) -> list[str]:
+def resolve_editor_command(file_path: Path, line: int | None = None) -> list[str]:
     raw_ed = (os.environ.get("VISUAL") or os.environ.get("EDITOR") or "").strip()
     if raw_ed:
         parts = shlex.split(raw_ed)
         if parts:
+            bin_name = Path(parts[0]).name.lower()
+            if line is not None and line > 1:
+                if bin_name == "micro":
+                    return [*parts, str(file_path), f"+{line}"]
+                if bin_name in ("vim", "nvim", "vi", "nano", "emacs", "kak"):
+                    return [*parts, f"+{line}", str(file_path)]
+                if bin_name in ("code", "cursor", "windsurf", "zed", "subl"):
+                    return [*parts, "-g" if bin_name != "zed" else "", f"{file_path}:{line}"] if bin_name != "zed" else [*parts, f"{file_path}:{line}"]
+                if bin_name in ("hx", "helix"):
+                    return [*parts, f"{file_path}:{line}"]
             return [*parts, str(file_path)]
+    if shutil.which("micro"):
+        return ["micro", str(file_path), *([f"+{line}"] if line and line > 1 else [])]
     if shutil.which("less"):
-        return ["less", "-R", str(file_path)]
-    return ["vi", str(file_path)]
+        return ["less", "-R", *([f"+{line}"] if line and line > 1 else []), str(file_path)]
+    return ["vi", *([f"+{line}"] if line and line > 1 else []), str(file_path)]

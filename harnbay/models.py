@@ -94,6 +94,7 @@ class McpVariantSpec:
     origin_plugin: str | None = None
     origin_registry: str = "default"
     overridden_registries: tuple[str, ...] = ()
+    is_native: bool = True
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class McpEntry:
     name: str
     variants: dict[str, McpVariantSpec]
     default_variant: str | None = None
+    declared_in_catalog: bool = True
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,7 @@ class SkillSpec:
     escapes_skill_dir: bool = False
     fetched: bool = True
     origin_registry: str = "default"
+    is_native: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,7 @@ class RuleVariantSpec:
     fetched: bool = True
     origin_registry: str = "default"
     overridden_registries: tuple[str, ...] = ()
+    is_native: bool = True
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,7 @@ class MarketplaceSource:
     fetched: bool = True
     origin_registry: str = "default"
     overridden_registries: tuple[str, ...] = ()
+    is_native: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,7 @@ class PluginSpec:
     tags: tuple[str, ...] = ()
     fetched: bool = True
     origin_registry: str = "default"
+    is_native: bool = False
 
 
 @dataclass(frozen=True)

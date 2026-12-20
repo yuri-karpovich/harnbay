@@ -1485,6 +1485,7 @@ def load_catalog(
                         fetched=rfetched,
                         origin_registry=reg_name,
                         overridden_registries=over_rv,
+                        is_native=rp.is_relative_to(reg_dir),
                     )
                     rule_entries[rname] = RuleEntry(
                         name=rname,
@@ -1553,6 +1554,7 @@ def load_catalog(
                         fetched=True,
                         origin_registry=reg_name,
                         overridden_registries=over_v,
+                        is_native=vp.is_relative_to(reg_dir),
                     )
                 if "default" in rcfg:
                     def_v = rcfg["default"]
@@ -1589,6 +1591,7 @@ def load_catalog(
                     fetched=True,
                     origin_registry=reg_name,
                     overridden_registries=over_v,
+                    is_native=rp.is_relative_to(reg_dir),
                 )
                 rule_entries[rname] = RuleEntry(name=rname, variants={"default": rv}, default_variant="default", order=ord_val)
 
@@ -1638,6 +1641,7 @@ def load_catalog(
                         fetched=True,
                         origin_registry=reg_name,
                         overridden_registries=over_mp,
+                        is_native=False,
                     )
                     continue
                 if not has_git:
@@ -1687,7 +1691,7 @@ def load_catalog(
             else:
                 raise ConfigError(f"[skills.{sk_name}] must be a path string or table {{ path = ..., tags = [...] }}.")
             sk_dir = expand_path(sk_path_str, resolved_home, reg_dir)
-            standalone_skill_defs[sk_name] = (sk_dir, inline_sk_tags, reg_name)
+            standalone_skill_defs[sk_name] = (sk_dir, inline_sk_tags, reg_name, sk_dir.is_relative_to(reg_dir))
 
         # 10. Dependencies [deps]
         for subj, dcfg in expect_table(raw, "deps").items():
@@ -1735,6 +1739,7 @@ def load_catalog(
                     fetched=rv.fetched,
                     origin_registry=rv.origin_registry,
                     overridden_registries=rv.overridden_registries,
+                    is_native=rv.is_native,
                 )
                 for vk, rv in re_old.variants.items()
             }
@@ -1812,7 +1817,7 @@ def load_catalog(
     skills: dict[str, SkillSpec] = {}
     skills_short: dict[str, list[SkillSpec]] = {}
 
-    for sk_name, (sk_dir, inline_sk_tags, sk_reg_name) in standalone_skill_defs.items():
+    for sk_name, (sk_dir, inline_sk_tags, sk_reg_name, sk_is_native) in standalone_skill_defs.items():
         sk_md = sk_dir / "SKILL.md"
         if not sk_md.is_file():
             raise ConfigError(f"Missing SKILL.md in {sk_dir}.")
@@ -1830,6 +1835,7 @@ def load_catalog(
             escapes_skill_dir=_skill_escapes_dir(text),
             fetched=True,
             origin_registry=sk_reg_name,
+            is_native=sk_is_native,
         )
         skills[sk_name] = spec
         skills_short.setdefault(spec.name, []).append(spec)
@@ -1875,6 +1881,7 @@ def load_catalog(
                     escapes_skill_dir=_skill_escapes_dir(text),
                     fetched=True,
                     origin_registry=mp_src.origin_registry,
+                    is_native=mp_src.is_native,
                 )
                 skills[sk_key] = sk_spec
                 skills_short.setdefault(sk_spec.name, []).append(sk_spec)
@@ -1909,9 +1916,13 @@ def load_catalog(
                             via_label="plugin",
                             origin_plugin=full_id,
                             origin_registry=mp_src.origin_registry,
+                            is_native=mp_src.is_native,
                         )
                         mcp_entries[srv_name] = McpEntry(
-                            name=srv_name, variants={"default": vspec}, default_variant="default"
+                            name=srv_name,
+                            variants={"default": vspec},
+                            default_variant="default",
+                            declared_in_catalog=False,
                         )
                     elif isinstance(srv_cfg.get("url"), str) and srv_cfg["url"].startswith("https://"):
                         try:
@@ -1925,9 +1936,13 @@ def load_catalog(
                                 via_label="https",
                                 origin_plugin=full_id,
                                 origin_registry=mp_src.origin_registry,
+                                is_native=mp_src.is_native,
                             )
                             mcp_entries[srv_name] = McpEntry(
-                                name=srv_name, variants={"default": vspec}, default_variant="default"
+                                name=srv_name,
+                                variants={"default": vspec},
+                                default_variant="default",
+                                declared_in_catalog=False,
                             )
                         except ConfigError:
                             continue
@@ -1957,6 +1972,7 @@ def load_catalog(
             tags=p_tags,
             fetched=True,
             origin_registry=mp_src.origin_registry,
+            is_native=mp_src.is_native,
         )
         plugins_by_id[full_id] = pspec
         plugins_grouped.setdefault(pname, []).append(pspec)
@@ -1988,6 +2004,7 @@ def load_catalog(
                 targets=targets,
                 fetched=False,
                 origin_registry=mp_src.origin_registry,
+                is_native=mp_src.is_native,
             )
             skills[sk_key] = sk_spec
             skills_short.setdefault(sk_short, []).append(sk_spec)
@@ -2012,6 +2029,7 @@ def load_catalog(
             tags=p_tags,
             fetched=False,
             origin_registry=mp_src.origin_registry,
+            is_native=mp_src.is_native,
         )
         plugins_by_id[full_id] = pspec
         plugins_grouped.setdefault(pname, []).append(pspec)

@@ -50,6 +50,13 @@ from .models import (
 )
 from .preview import resolve_editor_command, resolve_item_source
 from .reconciler import PlannedChange, ReconcilePlan, build_reconcile_plan, file_state_digest
+from .registry_ops import (
+    create_native_rule,
+    delete_native_item_from_registry,
+    find_toml_section_line,
+    move_native_item_between_registries,
+    set_item_tags_in_registry,
+)
 from .resolver import resolve_profile
 from .store import Store
 from .toml_edit import append_catalog_mcp_text, patch_harnbay_toml_text
@@ -812,23 +819,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reg_mgmt = sub.add_parser(
         "registry",
         parents=[common],
-        help="Inspect, compose (add/remove), switch (use), or pull registry catalogs",
+        help="Inspect, browse/edit (tui/tree), compose (add/remove), or author native rules & MCPs",
     )
     p_reg_mgmt.add_argument(
         "reg_action",
         nargs="?",
         default="status",
-        choices=("status", "list", "add", "remove", "use", "pull"),
+        choices=("status", "list", "tui", "tree", "add", "remove", "use", "pull", "new-rule", "tag", "mv", "rm"),
         help="Registry action (default: status)",
     )
-    p_reg_mgmt.add_argument("target", nargs="?", help="Registry name (for add/remove/pull) or target source (for use)")
-    p_reg_mgmt.add_argument("source", nargs="?", help="Local folder, github:<owner>/<repo>, or Git URL (for `add <name> <source>`)")
+    p_reg_mgmt.add_argument("target", nargs="?", help="Registry name or item key (`rules.foo`, `mcp.bar@var`)")
+    p_reg_mgmt.add_argument("source", nargs="?", help="Source folder/URL (for `add`) or tags string (for `tag`)")
     p_reg_mgmt.add_argument("--github", help="GitHub registry '<owner>/<repo>' (for `add` or `use`)")
     p_reg_mgmt.add_argument("--local", action="store_true", dest="use_local", help="Use local managed directory (for `add` or `use`)")
     p_reg_mgmt.add_argument("--https", action="store_true", help="Use HTTPS instead of SSH for GitHub URL")
     p_reg_mgmt.add_argument("--priority", type=int, help="Registry merge priority (higher overrides lower; for `add`)")
-    p_reg_mgmt.add_argument("--default", action="store_true", dest="set_default", help="Set as default target for `hb register` (for `add`)")
+    p_reg_mgmt.add_argument("--default", action="store_true", dest="set_default", help="Set as default write registry (for `add`)")
     p_reg_mgmt.add_argument("--profile", help=f"Starter profile name from <registry>/profiles/<name>{CONFIG_FILENAME} (for `add`)")
+    p_reg_mgmt.add_argument("--registry", dest="target_registry", help="Target registry name (for `new-rule` or `tag`)")
+    p_reg_mgmt.add_argument("--to", dest="to_registry", help="Destination registry name (for `mv`)")
+    p_reg_mgmt.add_argument("--tag", action="append", default=[], dest="reg_tags", help="Tag name (repeatable; for `new-rule` or `tag`)")
+    p_reg_mgmt.add_argument("--clean-refs", action="store_true", help=f"Also remove references from {CONFIG_FILENAME} files (for `rm`)")
     p_reg_mgmt.add_argument("--force", action="store_true", help="Force replacement of existing managed registry or entry")
 
     p_reg = sub.add_parser("register", parents=[common], help="Register a standalone MCP server in catalog.toml")
@@ -1367,6 +1378,213 @@ def run_cli(
                     print(f"✓ Pulled registry updates ({', '.join(pulled_regs) or 'none'}) and synchronized Store.", file=out)
                 return 0
 
+            # Remaining `hb registry` actions require loaded catalog (`tui`, `tree`, `new-rule`, `tag`, `mv`, `rm`)
+            catalog = load_catalog(catalog_link_path, home_dir=home_dir)
+            clients = _active_clients(catalog, cli_clients)
+            store = Store(catalog)
+
+            def _parse_registry_item_spec(raw_item: str | None) -> tuple[str, str, str | None]:
+                if not raw_item:
+                    raise ConfigError("Specify an item key (e.g. `rules.git@personal`, `mcp.drawio`, `plugins.code-review`).")
+                var_part: str | None = None
+                base_part = raw_item
+                if "@" in raw_item:
+                    base_part, var_part = raw_item.split("@", 1)
+                prof_tmp = resolve_profile(catalog, home_dir, enforce_policy=False)
+                grp_found, key_found, _ = _find_item_for_why(catalog, prof_tmp, base_part)
+                return grp_found, key_found, var_part
+
+            if reg_act == "tui":
+                if json_mode or not is_tty:
+                    raise ConfigError(f"`{CLI_NAME} registry tui` requires an interactive terminal TTY.")
+                from .tui import TuiModel, run_curses_tui
+
+                init_reg = getattr(ns, "target", None) or getattr(ns, "target_registry", None)
+                if init_reg:
+                    catalog.default_write_registry(init_reg)
+                model = TuiModel(
+                    catalog=catalog,
+                    target_dir=target_dir,
+                    clients=clients,
+                    store=store,
+                    history=history,
+                    initial_mode="studio",
+                    initial_registry=init_reg,
+                )
+                return run_curses_tui(model)
+
+            if reg_act == "tree":
+                from .tree import build_hierarchy_tree
+
+                flt_reg = getattr(ns, "target", None) or getattr(ns, "target_registry", None)
+                if flt_reg:
+                    catalog.default_write_registry(flt_reg)
+                all_exp: set[str] = set()
+                nodes, all_exp = build_hierarchy_tree(
+                    catalog, store, mode="studio", expanded_ids=all_exp, default_expanded_Ready=False, registry_filter=flt_reg
+                )
+                for _ in range(2):
+                    for n in nodes:
+                        if n.has_children:
+                            all_exp.add(n.node_id)
+                    nodes, all_exp = build_hierarchy_tree(
+                        catalog, store, mode="studio", expanded_ids=all_exp, default_expanded_Ready=True, registry_filter=flt_reg
+                    )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-tree",
+                                "registry_filter": flt_reg,
+                                "nodes": [
+                                    {
+                                        "id": n.node_id,
+                                        "depth": n.depth,
+                                        "kind": n.kind,
+                                        "title": n.title,
+                                        "subtitle": n.subtitle,
+                                        "native": n.is_native,
+                                        "registry": n.origin_registry,
+                                        "tags": list(n.tags),
+                                        "edit_path": str(n.edit_path) if n.edit_path else None,
+                                        "edit_line": n.edit_line,
+                                    }
+                                    for n in nodes
+                                ],
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                        file=out,
+                    )
+                else:
+                    for n in nodes:
+                        if n.kind == "root":
+                            print(f"\n{n.title} {n.subtitle}".rstrip(), file=out)
+                            continue
+                        ind = "  " * n.depth
+                        own = "✎" if n.is_native else "🔒"
+                        sub = f" {n.subtitle}" if n.subtitle else ""
+                        t_s = ("  [" + " ".join(f"#{t}" for t in n.tags) + "]") if n.tags else ""
+                        r_s = f"  {{{n.origin_registry}}}" if n.origin_registry else ""
+                        print(f"{ind}{own} {n.title}{sub}{t_s}{r_s}", file=out)
+                return 0
+
+            if reg_act == "new-rule":
+                raw_r = getattr(ns, "target", None)
+                if not raw_r:
+                    raise ConfigError(f"Specify rule name: `{CLI_NAME} registry new-rule <name>[@<variant>] [--registry <reg>]`.")
+                r_nm, r_var = (raw_r.split("@", 1)[0], raw_r.split("@", 1)[1]) if "@" in raw_r else (raw_r, None)
+                md_fp, reg_used = create_native_rule(
+                    catalog,
+                    reg_name=getattr(ns, "target_registry", None),
+                    rule_name=r_nm,
+                    variant=r_var,
+                    tags=list(getattr(ns, "reg_tags", ())),
+                )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-new-rule",
+                                "rule": r_nm,
+                                "variant": r_var,
+                                "registry": reg_used.name,
+                                "path": str(md_fp),
+                                "catalog": str(reg_used.catalog_path),
+                            },
+                            indent=2,
+                        ),
+                        file=out,
+                    )
+                else:
+                    v_s = f"@{r_var}" if r_var else ""
+                    print(f"✓ Created native rule rules.{r_nm}{v_s} -> {md_fp} (registry={reg_used.name}).", file=out)
+                return 0
+
+            if reg_act == "tag":
+                grp_t, key_t, var_t = _parse_registry_item_spec(getattr(ns, "target", None))
+                raw_tags: list[str] = list(getattr(ns, "reg_tags", ()))
+                pos_tags = getattr(ns, "source", None)
+                if pos_tags is not None:
+                    raw_tags.extend(x.strip() for x in pos_tags.replace(",", " ").split() if x.strip())
+                reg_used = set_item_tags_in_registry(
+                    catalog,
+                    reg_name=getattr(ns, "target_registry", None),
+                    section=grp_t,
+                    key=key_t,
+                    tags=raw_tags,
+                    variant=var_t,
+                )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-tag",
+                                "item": f"{grp_t}.{key_t}" + (f"@{var_t}" if var_t else ""),
+                                "tags": [t.lstrip("#") for t in raw_tags if t.lstrip("#")],
+                                "registry": reg_used.name,
+                            },
+                            indent=2,
+                        ),
+                        file=out,
+                    )
+                else:
+                    print(f"✓ Updated #tags for {grp_t}.{key_t} in registry {reg_used.name!r}.", file=out)
+                return 0
+
+            if reg_act == "mv":
+                dst_r = getattr(ns, "to_registry", None)
+                if not dst_r:
+                    raise ConfigError(f"Pass `--to <registry>` for `{CLI_NAME} registry mv <item> --to <registry>`.")
+                grp_m, key_m, var_m = _parse_registry_item_spec(getattr(ns, "target", None))
+                res_m = move_native_item_between_registries(
+                    catalog, section=grp_m, key=key_m, dst_reg_name=dst_r, variant=var_m
+                )
+                if json_mode:
+                    print(json.dumps({"ok": True, "action": "registry-mv", **res_m}, indent=2), file=out)
+                else:
+                    print(f"✓ Moved {res_m['item']} from {res_m['from_registry']} -> {res_m['to_registry']}.", file=out)
+                    for w_msg in res_m["warnings"]:
+                        print(f"  ⚠ {w_msg}", file=out)
+                return 0
+
+            if reg_act == "rm":
+                grp_d, key_d, var_d = _parse_registry_item_spec(getattr(ns, "target", None))
+                toml_dirs = discover_existing_toml_dirs(catalog, home_dir)
+                res_d = delete_native_item_from_registry(
+                    catalog,
+                    toml_dirs=toml_dirs,
+                    section=grp_d,
+                    key=key_d,
+                    variant=var_d,
+                    clean_project_refs=bool(getattr(ns, "clean_refs", False)),
+                )
+                ref_hid: str | None = None
+                if res_d["project_patches"]:
+                    ref_hid = commit_toml_edits(history, home_dir, res_d["project_patches"], action="registry-rm-refs")
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-rm",
+                                "registry": res_d["registry"],
+                                "removed_files": res_d["removed_files"],
+                                "cleaned_project_files": [str(p) for p in res_d["project_patches"]],
+                                "history_id": ref_hid,
+                            },
+                            indent=2,
+                        ),
+                        file=out,
+                    )
+                else:
+                    print(f"✓ Removed {grp_d}.{key_d} from registry {res_d['registry']!r}.", file=out)
+                return 0
+
         if cmd == "register":
             spec: dict[str, Any] = {}
             if ns.url:
@@ -1603,7 +1821,17 @@ def run_cli(
                 return 0
             if not is_tty:
                 raise ConfigError(f"`{CLI_NAME} open` requires a TTY (or pass `--path` to print the file path).")
-            ed_cmd = resolve_editor_command(src_path)
+            if grp in ("plugins", "skills") and (grp == "plugins" or catalog.skills[key].plugin is not None):
+                raise OwnershipConflictError(
+                    f"🔒 {grp}.{key} belongs to an external plugin marketplace (read-only in {APP_NAME}). "
+                    f"Use `{CLI_NAME} show {grp}.{key}` to read it, or `{CLI_NAME} open --path {grp}.{key}` to inspect its location."
+                )
+            line_no = 1
+            if grp == "mcp" and key in catalog.mcp and src_path.name == "catalog.toml":
+                v_k = item.variant or catalog.mcp[key].default_variant or "default"
+                cands = (f"mcp.{key}.variants.{v_k}", f"mcp.{key}") if v_k != "default" else (f"mcp.{key}",)
+                line_no = find_toml_section_line(src_path, cands)
+            ed_cmd = resolve_editor_command(src_path, line_no)
             return subprocess.call(ed_cmd)
 
         if cmd == "status":
