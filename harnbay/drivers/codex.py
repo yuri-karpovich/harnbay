@@ -22,25 +22,35 @@ from .base import (
 )
 
 
+_CODEX_TRUST_CACHE: dict[Path, tuple[int, int, tuple[Path, ...]]] = {}
+
+
 def is_codex_project_trusted(home_dir: Path, project_dir: Path) -> bool:
     cfg_path = home_dir / ".codex" / "config.toml"
-    if not cfg_path.is_file():
-        return False
     try:
-        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError:
+        st = cfg_path.stat()
+    except OSError:
         return False
-    projects = data.get("projects")
-    if not isinstance(projects, dict):
-        return False
+    cached = _CODEX_TRUST_CACHE.get(cfg_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        trusted_roots = cached[2]
+    else:
+        try:
+            data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            return False
+        projects = data.get("projects")
+        if not isinstance(projects, dict):
+            trusted_roots = ()
+        else:
+            roots: list[Path] = []
+            for p_str, meta in projects.items():
+                if isinstance(meta, dict) and meta.get("trust_level") == "trusted":
+                    roots.append(Path(p_str).expanduser().resolve())
+            trusted_roots = tuple(roots)
+        _CODEX_TRUST_CACHE[cfg_path] = (st.st_mtime_ns, st.st_size, trusted_roots)
     target = project_dir.resolve()
-    for p_str, meta in projects.items():
-        if not isinstance(meta, dict) or meta.get("trust_level") != "trusted":
-            continue
-        trusted_path = Path(p_str).expanduser().resolve()
-        if target == trusted_path or target.is_relative_to(trusted_path):
-            return True
-    return False
+    return any(target == tp or target.is_relative_to(tp) for tp in trusted_roots)
 
 
 def render_global_codex_toml(

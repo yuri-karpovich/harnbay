@@ -14,7 +14,14 @@ from harnbay.history import HistoryManager
 from harnbay.models import OwnershipConflictError
 from harnbay.preview import resolve_editor_command
 from harnbay.store import Store
-from harnbay.tui import TuiModel
+from harnbay.tui import (
+    TuiModel,
+    _format_tree_left_line,
+    _pad_cols,
+    _tail_fit,
+    disp_cols,
+    wrap_lines_to_width,
+)
 from tests.fixtures import make_fixture_home
 
 
@@ -367,6 +374,103 @@ priority = 20
             self.assertEqual(cat_fm.skills["acme-suite:time-sheet"].targets, ("agy", "claude"))
         finally:
             fm_skill_md.write_text(orig_md, encoding="utf-8")
+
+    def test_display_width_emoji_padding_adaptive_layout_and_pick_transparency(self) -> None:
+        # 1. Wide emoji (`🌐`, `🔒`) occupy 2 terminal columns; `_pad_cols` & `wrap_lines_to_width` must never overflow!
+        self.assertEqual(disp_cols("🌐"), 2)
+        self.assertEqual(disp_cols("🔒"), 2)
+        self.assertEqual(disp_cols(_pad_cols("  ▼ 🌐 acme-tools [1/2 picked]", 44)), 44)
+        self.assertEqual(disp_cols(_pad_cols("  • [ON ] acme-suite (2 sk)", 44)), 44)
+        tail_s = _tail_fit("New MCP in personal (very-long-command --with-many-flags-and-arguments)█", 32)
+        self.assertTrue(tail_s.endswith("█"))
+        self.assertLessEqual(disp_cols(tail_s), 32)
+
+        wrapped_emoji = wrap_lines_to_width(["🔒 MARKETPLACE (read-only content) 🌐 with multiple wide glyphs on one line"], 28)
+        self.assertTrue(all(disp_cols(ln) <= 28 for ln in wrapped_emoji))
+
+        # 2. Marketplace `pick` filter reports `[1/2 picked]` and lists hidden plugins in preview!
+        orig_core_cat = (self.reg_core / "catalog.toml").read_text(encoding="utf-8")
+        mp_acme = self.home / "mps/acme-tools"
+        (self.reg_core / "catalog.toml").write_text(
+            orig_core_cat.replace(
+                f'acme-tools   = {{ path = "{mp_acme}", tags = ["corp"] }}',
+                f'acme-tools   = {{ path = "{mp_acme}", tags = ["corp"], pick = ["acme-suite"] }}',
+            ),
+            encoding="utf-8",
+        )
+        try:
+            cat_picked = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+            mp_src = cat_picked.marketplaces["acme-tools"]
+            self.assertEqual(mp_src.total_local_plugins, 4)
+            self.assertEqual(mp_src.unpicked_plugins, ("acme-triage", "github-corp", "tracker-toolkit"))
+
+            proj = self.home / "projects/layout-demo"
+            proj.mkdir(parents=True)
+            tui = TuiModel(cat_picked, proj, ("agy", "codex"), Store(cat_picked), HistoryManager(self.home))
+            tui.set_all_tree_expanded(True)
+            nodes = tui.tree_nodes()
+            mp_node = next(n for n in nodes if n.node_id == "mp:acme-tools")
+            self.assertEqual(mp_node.subtitle, "[1/4 picked]")
+            self.assertIn(
+                "Not picked  : acme-triage, github-corp, tracker-toolkit (3 hidden by pick)",
+                mp_node.preview_body,
+            )
+
+            # Every rendered tree line in both narrow (46c) and wide (84c) widths fits exact column budget
+            for w_test in (46, 84):
+                for node in nodes:
+                    line = _pad_cols(_format_tree_left_line(node, "project", w_test), w_test)
+                    self.assertEqual(disp_cols(line), w_test)
+
+            # 2b. Toggle `[a]` (`toggle_show_unpicked_plugins`) reveals all unpicked plugins & their skills in tree!
+            self.assertFalse(any(n.node_id == "unpicked_plugin:acme-triage@acme-tools" for n in nodes))
+            self.assertTrue(tui.toggle_show_unpicked_plugins())
+            tui.set_all_tree_expanded(True)
+            nodes_all = tui.tree_nodes()
+            unpicked_pl = next(n for n in nodes_all if n.node_id == "unpicked_plugin:acme-triage@acme-tools")
+            unpicked_sk = next(
+                n for n in nodes_all if n.node_id == "unpicked_skill:acme-triage@acme-tools:incident-investigation"
+            )
+            self.assertIn("not in pick", unpicked_pl.subtitle)
+            self.assertIn("incident-investigation", unpicked_sk.preview_body)
+            for node in nodes_all:
+                self.assertEqual(disp_cols(_pad_cols(_format_tree_left_line(node, "project", 52), 52)), 52)
+
+            # 2c. `[i]` in Studio (`studio_toggle_plugin_in_pick`) & `hb registry pick` add/remove plugins in `pick`!
+            tui.switch_mode("studio")
+            _, new_pick = tui.studio_toggle_plugin_in_pick(unpicked_pl)
+            self.assertEqual(new_pick, ("acme-suite", "acme-triage"))
+            self.assertIn("acme-triage", tui.catalog.plugins_by_name)
+
+            rc_pk, pk_out, err_pk = self._run("registry", "pick", "acme-tools", "~acme-triage", "--json")
+            self.assertEqual(rc_pk, 0, err_pk)
+            self.assertEqual(json.loads(pk_out)["pick"], ["acme-suite"])
+
+            rc_tr, tr_out, err_tr = self._run("registry", "tree", "--all-plugins", "--json")
+            self.assertEqual(rc_tr, 0, err_tr)
+            self.assertTrue(any(n["kind"] == "unpicked_plugin" and n["title"] == "acme-triage" for n in json.loads(tr_out)["nodes"]))
+
+            # 2d. Persistent `[settings] show_unpicked_plugins = true` in `catalog.local.toml` works automatically
+            local_cat = self.home / ".harnbay/catalog.local.toml"
+            local_cat.write_text("[settings]\nshow_unpicked_plugins = true\n", encoding="utf-8")
+            try:
+                cat_def_all = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+                self.assertTrue(cat_def_all.show_unpicked_plugins)
+                tui_auto = TuiModel(cat_def_all, proj, ("agy", "codex"), Store(cat_def_all), HistoryManager(self.home))
+                self.assertTrue(tui_auto.show_unpicked_plugins)
+            finally:
+                local_cat.unlink(missing_ok=True)
+
+            # 3. Adaptive layout switches from Side-by-Side (`split` >=118c) to Stacked Top/Bottom (`stacked` <118c)
+            self.assertEqual(tui.effective_layout(140, 40), "split")
+            self.assertEqual(tui.effective_layout(100, 36), "stacked")
+            self.assertEqual(tui.cycle_layout_mode(), "split")
+            self.assertEqual(tui.cycle_layout_mode(), "stacked")
+            self.assertEqual(tui.cycle_layout_mode(), "tree")
+            self.assertEqual(tui.effective_layout(140, 40), "tree")
+            self.assertAlmostEqual(tui.adjust_split_ratio(0.05), 0.53)
+        finally:
+            (self.reg_core / "catalog.toml").write_text(orig_core_cat, encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -28,25 +29,102 @@ def canonical_json_hash(value: Any) -> str:
     return sha256_text(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
 
 
+_FILE_DIGEST_CACHE: dict[Path, tuple[int, int, int, str]] = {}
+_GIT_ROOT_CACHE: dict[Path, Path | None] = {}
+_GIT_TRACKED_CACHE: dict[Path, tuple[tuple[int, int] | None, frozenset[str]]] = {}
+_GIT_INDEX_RAW_CACHE: dict[Path, tuple[tuple[int, int], bytes | None]] = {}
+
+
 def file_state_digest(path: Path) -> str:
-    if path.is_symlink():
-        return "L:" + sha256_text(os.readlink(path))
-    if not path.exists():
+    try:
+        st = os.lstat(path)
+    except OSError:
         return "ABSENT"
-    if path.is_dir():
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        return "L:" + sha256_text(os.readlink(path))
+    if stat.S_ISDIR(mode):
         entries = sorted(p.name for p in path.iterdir())
         return "D:" + sha256_text("\0".join(entries))
-    return "F:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _FILE_DIGEST_CACHE.get(path)
+    if cached is not None and cached[:3] == sig:
+        return cached[3]
+    digest = "F:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    _FILE_DIGEST_CACHE[path] = (*sig, digest)
+    return digest
 
 
 def find_git_worktree_root(path: Path) -> Path | None:
-    cur = path.parent
+    parent = path.parent
+    if parent in _GIT_ROOT_CACHE:
+        return _GIT_ROOT_CACHE[parent]
+    visited: list[Path] = []
+    cur = parent
+    found: Path | None = None
     while True:
+        if cur in _GIT_ROOT_CACHE:
+            found = _GIT_ROOT_CACHE[cur]
+            break
+        visited.append(cur)
         if (cur / ".git").exists():
-            return cur
+            found = cur
+            break
         if cur.parent == cur:
-            return None
+            break
         cur = cur.parent
+    for v in visited:
+        _GIT_ROOT_CACHE[v] = found
+    return found
+
+
+def _resolve_git_dir(git_root: Path) -> Path | None:
+    dot_git = git_root / ".git"
+    try:
+        st = os.lstat(dot_git)
+    except OSError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        return dot_git
+    if stat.S_ISREG(st.st_mode):
+        raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw.startswith("gitdir:"):
+            return None
+        gdir = Path(raw[7:].strip())
+        return gdir if gdir.is_absolute() else (git_root / gdir).resolve()
+    return None
+
+
+def _git_index_signature_and_path(git_root: Path) -> tuple[tuple[int, int] | None, Path | None, Path | None]:
+    gdir = _resolve_git_dir(git_root)
+    if gdir is None:
+        return None, None, None
+    idx_p = gdir / "index"
+    try:
+        ist = os.stat(idx_p)
+        return (ist.st_mtime_ns, ist.st_size), idx_p, gdir
+    except OSError:
+        return (0, 0), idx_p, gdir
+
+
+def _fast_unsplit_index_bytes(git_root: Path, sig: tuple[int, int], idx_p: Path, gdir: Path) -> bytes | None:
+    """Return raw DIRC v2/v3 index bytes if safe for fast negative substring screening (no split-index)."""
+    cached = _GIT_INDEX_RAW_CACHE.get(git_root)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    try:
+        has_shared = any(name.startswith("sharedindex.") for name in os.listdir(gdir))
+        if has_shared:
+            _GIT_INDEX_RAW_CACHE[git_root] = (sig, None)
+            return None
+        raw = idx_p.read_bytes()
+    except OSError:
+        return None
+    if len(raw) >= 12 and raw[:8] in (b"DIRC\x00\x00\x00\x02", b"DIRC\x00\x00\x00\x03"):
+        _GIT_INDEX_RAW_CACHE[git_root] = (sig, raw)
+        return raw
+    _GIT_INDEX_RAW_CACHE[git_root] = (sig, None)
+    return None
 
 
 def is_git_tracked(path: Path) -> bool:
@@ -54,16 +132,34 @@ def is_git_tracked(path: Path) -> bool:
     if git_root is None:
         return False
     try:
-        rel = path.relative_to(git_root)
+        rel = path.relative_to(git_root).as_posix()
     except ValueError:
         return False
+    sig, idx_p, gdir = _git_index_signature_and_path(git_root)
+    if sig == (0, 0):
+        return False
+    cached = _GIT_TRACKED_CACHE.get(git_root)
+    if cached is not None and cached[0] == sig:
+        return rel in cached[1]
+    # Fast negative screen on DIRC v2/v3 index: avoids spawning `git` when path bytes are absent from index
+    if sig is not None and idx_p is not None and gdir is not None:
+        raw_idx = _fast_unsplit_index_bytes(git_root, sig, idx_p, gdir)
+        if raw_idx is not None and (rel.encode("utf-8") + b"\x00") not in raw_idx:
+            return False
     res = subprocess.run(
-        ["git", "-C", str(git_root), "ls-files", "--error-unmatch", "--", str(rel)],
+        ["git", "-C", str(git_root), "ls-files", "-z"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
-    return res.returncode == 0
+    if res.returncode != 0:
+        return False
+    tracked = frozenset(
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in res.stdout.split(b"\0")
+        if entry
+    )
+    _GIT_TRACKED_CACHE[git_root] = (sig, tracked)
+    return rel in tracked
 
 
 @dataclass(frozen=True)
@@ -207,12 +303,19 @@ def _plan_json_merge(
 ) -> tuple[PlannedChange, dict[str, Any] | None]:
     path = op.path
     is_claude_account_json = path == (home_dir / ".claude.json")
-    if not is_claude_account_json and is_git_tracked(path):
-        raise OwnershipConflictError(f"Refusing to modify git-tracked file: {path}")
     if path.is_symlink():
         raise OwnershipConflictError(f"Refusing to write through symlinked JSON config: {path} (remove symlink first).")
 
     existed = path.is_file()
+    is_global_root_file = path.parent in (
+        home_dir / ".gemini" / "config",
+        home_dir / ".claude",
+        home_dir,
+    )
+    if not existed and not prev_entry and not op.payload and not op.list_merges and not is_global_root_file:
+        return PlannedChange(path, "absent", "", "absent", ""), None
+    if not is_claude_account_json and is_git_tracked(path):
+        raise OwnershipConflictError(f"Refusing to modify git-tracked file: {path}")
     before_text = path.read_text(encoding="utf-8") if existed else ""
     if existed and before_text.strip():
         try:
@@ -377,15 +480,18 @@ def _plan_text_block(
     force: bool,
 ) -> tuple[PlannedChange, dict[str, Any] | None]:
     path = op.path
-    if is_git_tracked(path):
-        raise OwnershipConflictError(f"Refusing to modify git-tracked file: {path}")
     if path.is_symlink():
         raise OwnershipConflictError(f"Refusing to modify symlinked file: {path}")
+    existed = path.is_file()
+    body_stripped = (op.payload or "").strip()
+    if not existed and not prev_entry and not body_stripped:
+        return PlannedChange(path, "absent", "", "absent", ""), None
+    if is_git_tracked(path):
+        raise OwnershipConflictError(f"Refusing to modify git-tracked file: {path}")
 
     begin_m = TOML_BEGIN if op.comment_style == "toml" else MD_BEGIN
     end_m = TOML_END if op.comment_style == "toml" else MD_END
 
-    existed = path.is_file()
     before_text = path.read_text(encoding="utf-8") if existed else ""
     created_by_us = bool((prev_entry or {}).get("created_by_us", not existed))
     prev_hash = (prev_entry or {}).get("block_sha256")
@@ -507,6 +613,8 @@ def _plan_symlink_dir(
     dir_path = op.path
     wanted: dict[str, Path] = dict(op.payload or {})
     prev_links: dict[str, str] = dict((prev_entry or {}).get("symlinks", {}))
+    if not wanted and not prev_links:
+        return [], None
     changes: list[PlannedChange] = []
 
     for name, old_target in sorted(prev_links.items()):

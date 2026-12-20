@@ -37,7 +37,15 @@ NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_:.+-]*$")
 TAG_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_+-]*$")
 GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
-SETTINGS_KEYS = {"personal_env", "repos_cache", "store_dir", "project_roots", "clients", "codex"}
+SETTINGS_KEYS = {
+    "personal_env",
+    "repos_cache",
+    "store_dir",
+    "project_roots",
+    "clients",
+    "codex",
+    "show_unpicked_plugins",
+}
 CODEX_SETTINGS_KEYS = {"env_keys", "retired_env_keys", "project_doc_fallback_filenames"}
 TOP_CATALOG_KEYS = {
     "settings",
@@ -808,6 +816,7 @@ class Catalog:
         policy: PolicySpec,
         install_launchers: dict[str, Path],
         install_symlinks: dict[Path, Path],
+        show_unpicked_plugins: bool = False,
     ) -> None:
         self.catalog_path = catalog_path
         self.registries = registries
@@ -843,6 +852,7 @@ class Catalog:
         self.policy = policy
         self.install_launchers = install_launchers
         self.install_symlinks = install_symlinks
+        self.show_unpicked_plugins = show_unpicked_plugins
 
     @property
     def input_files(self) -> list[Path]:
@@ -1159,6 +1169,7 @@ def load_catalog(
     store_dir = expand_path(f"~/{STATE_DIR_NAME}/store", resolved_home)
     project_roots: tuple[Path, ...] = (expand_path("~/projects", resolved_home),)
     clients: tuple[str, ...] = ("agy", "codex")
+    show_unpicked_plugins: bool = False
     codex_env_keys_acc: list[str] = []
     codex_retired_env_acc: set[str] = set()
     codex_fallbacks: tuple[str, ...] = ("CLAUDE.md",)
@@ -1217,6 +1228,10 @@ def load_catalog(
                 clients = expect_str_list(settings, "clients")
                 if not clients or set(clients) - set(VALID_CLIENTS):
                     raise ConfigError(f"settings.clients must be subset of {VALID_CLIENTS}.")
+            if "show_unpicked_plugins" in settings:
+                if not isinstance(settings["show_unpicked_plugins"], bool):
+                    raise ConfigError("settings.show_unpicked_plugins must be a boolean.")
+                show_unpicked_plugins = settings["show_unpicked_plugins"]
             if "codex" in settings:
                 codex_cfg = expect_table(settings, "codex")
                 reject_unknown_keys(codex_cfg, CODEX_SETTINGS_KEYS, "settings.codex")
@@ -1778,7 +1793,7 @@ def load_catalog(
     unfetched_plugin_stubs: list[tuple[MarketplaceSource, dict[str, Any]]] = []
     known_plugin_names: set[str] = set()
 
-    for mp_name, mp_src in marketplaces.items():
+    for mp_name, mp_src in list(marketplaces.items()):
         wanted = set(mp_src.pick) if mp_src.pick else None
         if mp_src.fetched and mp_src.root_dir.is_dir():
             mp_json_path = (mp_src.root_dir / ".claude-plugin" / "marketplace.json").resolve()
@@ -1789,26 +1804,43 @@ def load_catalog(
             if not isinstance(entries, list):
                 raise ConfigError(f"Invalid plugins list in {mp_json_path}.")
             found_names: set[str] = set()
+            all_local_names: list[str] = []
+            unpicked_local: list[str] = []
+            pending_records: list[tuple[dict[str, Any], Path]] = []
             for entry in entries:
                 if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                     continue
                 pname = entry["name"]
-                if wanted is not None and pname not in wanted:
-                    continue
                 src_rel = entry.get("source")
                 if not isinstance(src_rel, str):
-                    if wanted is not None:
+                    if wanted is not None and pname in wanted:
                         raise ConfigError(f"Plugin {pname!r} in {mp_name!r} does not have a local relative path.")
                     continue
                 pdir = (mp_src.root_dir / src_rel).resolve()
                 if not pdir.is_relative_to(mp_src.root_dir) or not pdir.is_dir():
-                    raise ConfigError(f"Invalid plugin directory {pdir} for {pname}@{mp_name}.")
+                    if wanted is None or pname in wanted:
+                        raise ConfigError(f"Invalid plugin directory {pdir} for {pname}@{mp_name}.")
+                    continue
+                all_local_names.append(pname)
+                if wanted is not None and pname not in wanted:
+                    unpicked_local.append(pname)
+                    continue
                 found_names.add(pname)
                 known_plugin_names.add(pname)
-                raw_plugin_records.append((mp_src, entry, pdir))
+                pending_records.append((entry, pdir))
             if wanted is not None and wanted - found_names:
                 missing = sorted(wanted - found_names)[0]
                 raise ConfigError(f"Picked plugin {missing!r} not found in marketplace {mp_name!r}.")
+            mp_src = MarketplaceSource(
+                **{
+                    **mp_src.__dict__,
+                    "total_local_plugins": len(all_local_names),
+                    "unpicked_plugins": tuple(sorted(dict.fromkeys(unpicked_local))),
+                }
+            )
+            marketplaces[mp_name] = mp_src
+            for entry, pdir in pending_records:
+                raw_plugin_records.append((mp_src, entry, pdir))
         else:
             idx_plugins = indexed_mps.get(mp_name, {}).get("plugins", [])
             seen_stub_names: set[str] = set()
@@ -2111,4 +2143,5 @@ def load_catalog(
         policy=policy_spec,
         install_launchers=install_launchers,
         install_symlinks=install_symlinks,
+        show_unpicked_plugins=show_unpicked_plugins,
     )

@@ -57,6 +57,7 @@ from .registry_ops import (
     move_native_item_between_registries,
     set_item_tags_in_registry,
     set_item_targets_in_registry,
+    update_marketplace_pick_in_registry,
 )
 from .resolver import resolve_profile
 from .store import Store
@@ -306,8 +307,14 @@ def validate_subtree_policy(
     catalog: Catalog,
     modified_dirs: list[Path],
     layer_overrides: dict[Path, str | None],
+    *,
+    existing_toml_dirs: list[Path] | None = None,
 ) -> None:
-    existing_dirs = discover_existing_toml_dirs(catalog, catalog.home_dir)
+    existing_dirs = (
+        existing_toml_dirs
+        if existing_toml_dirs is not None
+        else discover_existing_toml_dirs(catalog, catalog.home_dir)
+    )
     override_dirs = [p.parent.resolve() for p in layer_overrides]
     candidates = set(existing_dirs) | set(override_dirs) | {d.resolve() for d in modified_dirs}
     scopes_to_check: set[Path] = set()
@@ -828,11 +835,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "reg_action",
         nargs="?",
         default="status",
-        choices=("status", "list", "tui", "tree", "add", "remove", "use", "pull", "new-rule", "tag", "targets", "mv", "rm"),
+        choices=(
+            "status",
+            "list",
+            "tui",
+            "tree",
+            "add",
+            "remove",
+            "use",
+            "pull",
+            "new-rule",
+            "tag",
+            "targets",
+            "pick",
+            "mv",
+            "rm",
+        ),
         help="Registry action (default: status)",
     )
-    p_reg_mgmt.add_argument("target", nargs="?", help="Registry name or item key (`rules.foo`, `mcp.bar@var`)")
-    p_reg_mgmt.add_argument("source", nargs="?", help="Source folder/URL (for `add`) or tags string (for `tag`)")
+    p_reg_mgmt.add_argument("target", nargs="?", help="Registry name, marketplace name, or item key (`rules.foo`, `mcp.bar@var`)")
+    p_reg_mgmt.add_argument("source", nargs="?", help="Source folder/URL (for `add`), tags/drivers, or pick spec (`+plugin,~plugin,all`)")
+    p_reg_mgmt.add_argument("--all-plugins", action="store_true", dest="all_mp_plugins", help="Include unpicked marketplace plugins (for `tree` / `tui`)")
     p_reg_mgmt.add_argument("--github", help="GitHub registry '<owner>/<repo>' (for `add` or `use`)")
     p_reg_mgmt.add_argument("--local", action="store_true", dest="use_local", help="Use local managed directory (for `add` or `use`)")
     p_reg_mgmt.add_argument("--https", action="store_true", help="Use HTTPS instead of SSH for GitHub URL")
@@ -1414,6 +1437,8 @@ def run_cli(
                     initial_mode="studio",
                     initial_registry=init_reg,
                 )
+                if bool(getattr(ns, "all_mp_plugins", False)):
+                    model.show_unpicked_plugins = True
                 return run_curses_tui(model)
 
             if reg_act == "tree":
@@ -1422,16 +1447,29 @@ def run_cli(
                 flt_reg = getattr(ns, "target", None) or getattr(ns, "target_registry", None)
                 if flt_reg:
                     catalog.default_write_registry(flt_reg)
+                show_unpicked_flag = bool(getattr(ns, "all_mp_plugins", False)) or catalog.show_unpicked_plugins
                 all_exp: set[str] = set()
                 nodes, all_exp = build_hierarchy_tree(
-                    catalog, store, mode="studio", expanded_ids=all_exp, default_expanded_Ready=False, registry_filter=flt_reg
+                    catalog,
+                    store,
+                    mode="studio",
+                    expanded_ids=all_exp,
+                    default_expanded_Ready=False,
+                    registry_filter=flt_reg,
+                    show_unpicked=show_unpicked_flag,
                 )
                 for _ in range(2):
                     for n in nodes:
                         if n.has_children:
                             all_exp.add(n.node_id)
                     nodes, all_exp = build_hierarchy_tree(
-                        catalog, store, mode="studio", expanded_ids=all_exp, default_expanded_Ready=True, registry_filter=flt_reg
+                        catalog,
+                        store,
+                        mode="studio",
+                        expanded_ids=all_exp,
+                        default_expanded_Ready=True,
+                        registry_filter=flt_reg,
+                        show_unpicked=show_unpicked_flag,
                     )
                 if json_mode:
                     print(
@@ -1567,6 +1605,43 @@ def run_cli(
                 else:
                     print(
                         f"✓ Updated target drivers for {grp_drv}.{key_drv} -> {', '.join(clean_drvs)} (registry={reg_used.name}).",
+                        file=out,
+                    )
+                return 0
+
+            if reg_act == "pick":
+                mp_target = getattr(ns, "target", None)
+                if not mp_target:
+                    raise ConfigError(
+                        f"Specify marketplace name: `{CLI_NAME} registry pick <marketplace> <+plugin|~plugin|all|p1,p2>`."
+                    )
+                raw_pick = getattr(ns, "source", None) or "all"
+                pick_tokens = [x.strip() for x in raw_pick.replace(",", " ").split() if x.strip()]
+                reg_used, updated_pick = update_marketplace_pick_in_registry(
+                    catalog,
+                    mp_name=mp_target,
+                    pick_specs=pick_tokens,
+                    reg_name=getattr(ns, "target_registry", None),
+                    toml_dirs=discover_existing_toml_dirs(catalog, home_dir),
+                )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-pick",
+                                "marketplace": mp_target,
+                                "pick": list(updated_pick) if updated_pick else None,
+                                "registry": reg_used.name,
+                            },
+                            indent=2,
+                        ),
+                        file=out,
+                    )
+                else:
+                    disp_p = ", ".join(updated_pick) if updated_pick else "ALL local plugins"
+                    print(
+                        f"✓ Updated pick for marketplace {mp_target!r} -> {disp_p} (registry={reg_used.name}).",
                         file=out,
                     )
                 return 0

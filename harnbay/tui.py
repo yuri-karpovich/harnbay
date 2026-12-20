@@ -4,8 +4,8 @@ import curses
 import shlex
 import subprocess
 import tempfile
-import textwrap
 import tomllib
+import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +48,7 @@ from .registry_ops import (
     replace_toml_sections,
     set_item_tags_in_registry,
     set_item_targets_in_registry,
+    update_marketplace_pick_in_registry,
 )
 from .resolver import resolve_profile
 from .store import Store
@@ -71,10 +72,12 @@ PROJECT_HELP_LINES = [
     "+ / -            Explicitly pin true / false in active layer",
     "/                Search tree by name, @variant, or #tag (auto-expands matches)",
     "f                Cycle filter: All / Enabled / Available / Local",
+    "a                Toggle showing ALL marketplace plugins (including ones excluded by `pick`)",
     "d                Auto-add unambiguous required dependencies [deps]",
     "",
     "g                Switch to REGISTRY STUDIO (browse & edit native registry items)",
-    "J / K (PgDn/Up)  Scroll right-panel file preview down / up",
+    "Tab / < / >      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
+    "J / K (PgDn/Up)  Scroll file preview down / up",
     "o                Open native registry file (✎) in $VISUAL/$EDITOR (🔒 marketplace items are read-only)",
     "Enter            Expand/collapse group, or open full-screen content preview on leaf",
     f"S                Show live ASCII architecture & routing diagram ({CLI_NAME} status)",
@@ -94,6 +97,8 @@ STUDIO_HELP_LINES = [
     "z / Z            Collapse plugins & variants / expand entire tree",
     "1 / 2 / 3 / 4    Jump to Plugins / MCP Servers / Rules / Registry Config",
     "[ / ]            Filter by registry: ALL (merged) / core / work / personal ...",
+    "a                Toggle showing ALL marketplace plugins (including ones excluded by `pick`)",
+    "i                Include/exclude plugin in marketplace `pick = [...]` (or edit `pick` on marketplace)",
     "/                Search across all registries by name, @variant, or #tag",
     "",
     "o                Open native file or catalog.toml +line in $VISUAL/$EDITOR (validated on exit)",
@@ -104,6 +109,7 @@ STUDIO_HELP_LINES = [
     "m                Move native Rule or MCP (with files) to another registry",
     "x                Delete native Rule or MCP (checks active project .harnbay.toml files first)",
     f"P                Rebuild Store, refresh catalog.index.json & sync projects ({CLI_NAME} build + up --all)",
+    "Tab / < / >      Cycle layout (Auto / Split / Stacked / Full Tree) or resize split divider",
     "g                Switch back to PROJECT TUI",
     "Q                Quit",
 ]
@@ -122,42 +128,188 @@ class TuiRow:
     tags: tuple[str, ...]
 
 
+LAYOUT_MODES: tuple[str, ...] = ("auto", "split", "stacked", "tree")
+LAYOUT_LABELS: dict[str, str] = {
+    "auto": "Auto (Split >=118c, Stacked <118c)",
+    "split": "Side-by-Side (Left Tree / Right Preview)",
+    "stacked": "Stacked (Top Tree / Bottom Preview)",
+    "tree": "Full-Width Tree ([Enter] for Preview)",
+}
+
+
+def char_cols(ch: str) -> int:
+    """Return terminal cell width of a single Unicode character (0, 1, or 2)."""
+    if not ch.isprintable():
+        return 0
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _sanitize_printable(text: str) -> str:
+    return "".join(ch if (ch.isprintable() or unicodedata.category(ch) in ("Mn", "Me")) else " " for ch in text)
+
+
+def disp_cols(text: str) -> int:
+    """Return visual terminal column width of `text` (accounting for 2-col emoji/wide chars)."""
+    return sum(char_cols(ch) for ch in _sanitize_printable(text))
+
+
 def _fit(text: str, width: int) -> str:
+    """Clip `text` to at most `width` terminal columns, adding `…` when truncated."""
     if width <= 0:
         return ""
-    clean = "".join(ch if ch.isprintable() else " " for ch in text)
-    if len(clean) <= width:
+    clean = _sanitize_printable(text)
+    if disp_cols(clean) <= width:
         return clean
-    return "…" if width == 1 else clean[: width - 1] + "…"
+    if width == 1:
+        return "…"
+    limit = width - 1
+    out: list[str] = []
+    used = 0
+    for ch in clean:
+        cw = char_cols(ch)
+        if used + cw > limit:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out) + "…"
+
+
+def _tail_fit(text: str, width: int) -> str:
+    """Keep the trailing `width` terminal columns of `text` so active input cursors stay visible."""
+    if width <= 0:
+        return ""
+    clean = _sanitize_printable(text)
+    if disp_cols(clean) <= width:
+        return clean
+    if width == 1:
+        return "…"
+    limit = width - 1
+    rev: list[str] = []
+    used = 0
+    for ch in reversed(clean):
+        cw = char_cols(ch)
+        if used + cw > limit:
+            break
+        rev.append(ch)
+        used += cw
+    return "…" + "".join(reversed(rev))
+
+
+def _pad_cols(text: str, width: int) -> str:
+    """Clip and right-pad `text` with spaces to occupy exactly `width` terminal columns."""
+    if width <= 0:
+        return ""
+    clipped = _fit(text, width)
+    return clipped + (" " * max(0, width - disp_cols(clipped)))
+
+
+def _slice_cols(text: str, start_col: int, width: int) -> str:
+    """Extract a horizontal slice starting at visual column `start_col` for panning diagrams."""
+    if width <= 0:
+        return ""
+    clean = _sanitize_printable(text)
+    if start_col <= 0:
+        return _fit(clean, width)
+    col = 0
+    idx = 0
+    n = len(clean)
+    while idx < n and col < start_col:
+        cw = char_cols(clean[idx])
+        col += cw
+        idx += 1
+    prefix = " " if col > start_col else ""
+    rem = prefix + clean[idx:]
+    if start_col > 0 and rem:
+        return "‹" + _fit(rem[1:] if prefix else rem, max(0, width - 1))
+    return _fit(rem, width)
+
+
+def _pick_fitting(width: int, *candidates: str) -> str:
+    """Return the first candidate string whose visual width fits `width` columns."""
+    for cand in candidates:
+        if disp_cols(cand) <= width:
+            return cand
+    return _fit(candidates[-1], width) if candidates else ""
+
+
+def _split_long_token_by_cols(token: str, max_cols: int) -> list[str]:
+    w = max(1, max_cols)
+    chunks: list[str] = []
+    buf: list[str] = []
+    used = 0
+    for ch in token:
+        cw = char_cols(ch)
+        if used + cw > w and buf:
+            chunks.append("".join(buf))
+            buf = [ch]
+            used = cw
+        else:
+            buf.append(ch)
+            used += cw
+    if buf:
+        chunks.append("".join(buf))
+    return chunks or [""]
 
 
 def wrap_lines_to_width(lines: list[str], width: int) -> list[str]:
-    """Word-wrap lines to panel width without truncating content, preserving indentation."""
+    """Word-wrap lines to panel terminal-column width without truncating content, preserving indentation."""
     w = max(12, width)
     wrapped: list[str] = []
     for raw in lines:
         expanded = raw.expandtabs(2)
-        clean = "".join(ch if ch.isprintable() else " " for ch in expanded).rstrip()
+        clean = _sanitize_printable(expanded).rstrip()
         if not clean:
             wrapped.append("")
             continue
-        if len(clean) <= w:
+        if disp_cols(clean) <= w:
             wrapped.append(clean)
             continue
         lead_spaces = len(clean) - len(clean.lstrip(" "))
         base_indent = min(lead_spaces, w // 3)
         stripped = clean[lead_spaces:]
         bullet_extra = 2 if stripped.startswith(("- ", "* ", "• ")) else 0
-        sub_indent = " " * min(base_indent + bullet_extra, w // 2)
-        chunks = textwrap.wrap(
-            clean,
-            width=w,
-            initial_indent="",
-            subsequent_indent=sub_indent,
-            break_long_words=True,
-            break_on_hyphens=False,
-        )
-        wrapped.extend(chunks if chunks else [""])
+        init_prefix = " " * base_indent
+        sub_prefix = " " * min(base_indent + bullet_extra, w // 2)
+
+        cur_prefix = init_prefix
+        cur_words: list[str] = []
+        cur_cols = len(cur_prefix)
+
+        for word in stripped.split(" "):
+            if word == "":
+                if cur_words and cur_cols + 1 <= w:
+                    cur_words[-1] += " "
+                    cur_cols += 1
+                continue
+            w_cols = disp_cols(word)
+            sep = 1 if cur_words else 0
+            if cur_cols + sep + w_cols <= w:
+                cur_words.append(word)
+                cur_cols += sep + w_cols
+                continue
+
+            if cur_words:
+                wrapped.append((cur_prefix + " ".join(cur_words)).rstrip())
+                cur_prefix = sub_prefix
+                cur_words = []
+                cur_cols = len(cur_prefix)
+
+            avail_for_word = max(4, w - len(cur_prefix))
+            if w_cols <= avail_for_word:
+                cur_words = [word]
+                cur_cols = len(cur_prefix) + w_cols
+            else:
+                pieces = _split_long_token_by_cols(word, avail_for_word)
+                for piece in pieces[:-1]:
+                    wrapped.append((cur_prefix + piece).rstrip())
+                    cur_prefix = sub_prefix
+                cur_words = [pieces[-1]]
+                cur_cols = len(cur_prefix) + disp_cols(pieces[-1])
+
+        if cur_words:
+            wrapped.append((cur_prefix + " ".join(cur_words)).rstrip())
     return wrapped
 
 
@@ -185,6 +337,9 @@ class TuiModel:
         self.history = history
 
         self.mode: str = initial_mode
+        self.layout_mode: str = "auto"
+        self.split_ratio: float = 0.48
+        self.show_unpicked_plugins: bool = bool(catalog.show_unpicked_plugins)
         self.studio_reg_idx: int = 0
         if initial_registry:
             opts = self.studio_registry_options()
@@ -205,11 +360,54 @@ class TuiModel:
         self.disk_texts: dict[Path, str] = {}
         self.drafts: dict[Path, str] = {}
         self._all_projects_cache: list[Path] | None = None
+        self._existing_toml_dirs_cache: list[Path] | None = None
+        self._layer_role_cache: dict[Path, tuple[str, str]] = {}
+        self._git_dirty_cache: dict[Path, bool] = {}
+        self._local_sections_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self._tree_cache_key: Any = None
+        self._tree_cache_nodes: list[TreeNode] = []
 
         self.profile: ResolvedProfile
         self.policy_error: str | None = None
         self._ensure_draft_loaded(self.active_toml_path)
         self._refresh_profile()
+
+    def effective_layout(self, width: int, height: int) -> str:
+        """Resolve active layout (`split` | `stacked` | `tree`) for terminal size `width x height`."""
+        if self.layout_mode == "tree":
+            return "tree"
+        if self.layout_mode == "split":
+            return "split" if width >= 88 else ("stacked" if height >= 18 else "tree")
+        if self.layout_mode == "stacked":
+            return "stacked" if height >= 18 else "tree"
+        # "auto": wide terminals get Side-by-Side; narrower terminals get full-width Stacked Top/Bottom
+        if width >= 118:
+            return "split"
+        if height >= 18:
+            return "stacked"
+        return "tree"
+
+    def cycle_layout_mode(self) -> str:
+        idx = LAYOUT_MODES.index(self.layout_mode) if self.layout_mode in LAYOUT_MODES else 0
+        self.layout_mode = LAYOUT_MODES[(idx + 1) % len(LAYOUT_MODES)]
+        self.status_message = f"Layout -> {LAYOUT_LABELS[self.layout_mode]}"
+        return self.layout_mode
+
+    def adjust_split_ratio(self, delta: float) -> float:
+        self.split_ratio = round(max(0.32, min(0.68, self.split_ratio + delta)), 2)
+        if self.layout_mode in ("stacked", "tree"):
+            self.layout_mode = "split"
+        pct = int(self.split_ratio * 100)
+        self.status_message = f"Split divider -> {pct}% tree / {100 - pct}% preview"
+        return self.split_ratio
+
+    def toggle_show_unpicked_plugins(self) -> bool:
+        self.show_unpicked_plugins = not self.show_unpicked_plugins
+        if self.show_unpicked_plugins:
+            self.status_message = "Showing ALL marketplace plugins (including items excluded by `pick`). Press [a] to hide."
+        else:
+            self.status_message = "Hiding plugins excluded by marketplace `pick` filter. Press [a] to show all."
+        return self.show_unpicked_plugins
 
     @property
     def target_dir(self) -> Path:
@@ -234,6 +432,7 @@ class TuiModel:
         if next_m == self.mode:
             return
         self.mode = next_m
+        self._git_dirty_cache.clear()
         self.preview_scroll = 0
         self.tree_cursor = 0
         if self.mode == "studio":
@@ -285,6 +484,16 @@ class TuiModel:
             self._all_projects_cache = discover_all_projects(self.catalog, self.catalog.home_dir)
         return self._all_projects_cache
 
+    def existing_toml_dirs(self) -> list[Path]:
+        if self._existing_toml_dirs_cache is None:
+            self._existing_toml_dirs_cache = discover_existing_toml_dirs(self.catalog, self.catalog.home_dir)
+        return self._existing_toml_dirs_cache
+
+    def registry_is_git_dirty(self, root_dir: Path) -> bool:
+        if root_dir not in self._git_dirty_cache:
+            self._git_dirty_cache[root_dir] = git_is_dirty(root_dir)
+        return self._git_dirty_cache[root_dir]
+
     def scope_chain(self) -> list[Path]:
         home = self.catalog.home_dir
         rel_parts = () if self.launch_dir == home else self.launch_dir.relative_to(home).parts
@@ -304,13 +513,31 @@ class TuiModel:
 
     def layer_role_and_name(self, layer_dir: Path | None = None) -> tuple[str, str]:
         d = (layer_dir or self.active_dir).resolve()
+        cached = self._layer_role_cache.get(d)
+        if cached is not None:
+            return cached
         home = self.catalog.home_dir
         if d == home:
-            return ("GLOBAL", "~")
+            res = ("GLOBAL", "~")
+            self._layer_role_cache[d] = res
+            return res
 
         projects_root = home / "projects"
-        has_children = any(p != d and p.is_relative_to(d) for p in self.all_projects())
-        is_group = (d != self.launch_dir) or (has_children and not (d / ".git").exists())
+        if d != self.launch_dir:
+            is_group = True
+        elif (d / ".git").exists():
+            is_group = False
+        else:
+            # Fast shallow check (1 level) instead of walking all ~200 repos on TUI startup!
+            has_children = False
+            if d.is_dir():
+                with suppress(OSError):
+                    for ch in d.iterdir():
+                        if not ch.name.startswith(".") and ch.is_dir() and not ch.is_symlink():
+                            if (ch / ".git").exists() or (ch / CONFIG_FILENAME).is_file():
+                                has_children = True
+                                break
+            is_group = has_children
         role = "GROUP" if is_group else "PROJECT"
 
         if is_group and d.is_relative_to(projects_root) and d != projects_root:
@@ -319,7 +546,9 @@ class TuiModel:
             name = "projects"
         else:
             name = d.name
-        return (role, name)
+        res = (role, name)
+        self._layer_role_cache[d] = res
+        return res
 
     def layer_display_title(self, layer_dir: Path | None = None) -> str:
         role, name = self.layer_role_and_name(layer_dir)
@@ -368,18 +597,23 @@ class TuiModel:
         return [p for p in self.all_projects() if p != ad and p.is_relative_to(ad)]
 
     def _local_section_dict(self, section: str) -> dict[str, Any]:
-        raw = self.draft_toml_text
-        if not raw.strip():
-            return {}
-        try:
-            parsed = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError:
-            return {}
-        tbl = parsed.get(section)
-        return tbl if isinstance(tbl, dict) else {}
+        return self._all_local_sections().get(section, {})
 
     def _all_local_sections(self) -> dict[str, dict[str, Any]]:
-        return {sec: self._local_section_dict(sec) for sec in SECTIONS}
+        raw = self.draft_toml_text
+        if self._local_sections_cache is not None and self._local_sections_cache[0] == raw:
+            return self._local_sections_cache[1]
+        if not raw.strip():
+            res: dict[str, dict[str, Any]] = {sec: {} for sec in SECTIONS}
+        else:
+            try:
+                parsed = tomllib.loads(raw)
+            except tomllib.TOMLDecodeError:
+                res = {sec: {} for sec in SECTIONS}
+            else:
+                res = {sec: (parsed[sec] if isinstance(parsed.get(sec), dict) else {}) for sec in SECTIONS}
+        self._local_sections_cache = (raw, res)
+        return res
 
     def _overrides(self) -> dict[Path, str | None]:
         return dict(self.drafts)
@@ -390,7 +624,9 @@ class TuiModel:
         self.policy_error = None
         check_dirs = [self.active_dir, self.launch_dir, *(p.parent for p in self.dirty_files())]
         try:
-            validate_subtree_policy(self.catalog, check_dirs, ov)
+            validate_subtree_policy(
+                self.catalog, check_dirs, ov, existing_toml_dirs=self.existing_toml_dirs()
+            )
         except PolicyConflictError as exc:
             self.policy_error = str(exc)
 
@@ -401,6 +637,11 @@ class TuiModel:
             self.catalog = load_catalog(self.catalog.catalog_path, home_dir=self.catalog.home_dir)
             self.store = Store(self.catalog)
         self._all_projects_cache = None
+        self._existing_toml_dirs_cache = None
+        self._layer_role_cache.clear()
+        self._git_dirty_cache.clear()
+        self._local_sections_cache = None
+        self._tree_cache_key = None
         self.disk_texts.clear()
         self.drafts.clear()
         if keep_drafts:
@@ -439,6 +680,21 @@ class TuiModel:
 
     # ── Unified Hierarchy Tree API ──
     def tree_nodes(self) -> list[TreeNode]:
+        cache_k = (
+            id(self.catalog),
+            self.mode,
+            self.active_dir,
+            self.active_studio_registry if self.mode == "studio" else None,
+            self.filter_idx,
+            self.search_query,
+            self.show_unpicked_plugins,
+            self._tree_initialized,
+            frozenset(self.expanded_ids),
+            self.draft_toml_text if self.mode == "project" else "",
+            id(self.profile) if self.mode == "project" else 0,
+        )
+        if self._tree_cache_key == cache_k:
+            return self._tree_cache_nodes
         nodes, updated_exp = build_hierarchy_tree(
             self.catalog,
             self.store,
@@ -451,9 +707,25 @@ class TuiModel:
             registry_filter=self.active_studio_registry if self.mode == "studio" else None,
             filter_name=self.current_filter,
             search_query=self.search_query,
+            show_unpicked=self.show_unpicked_plugins,
         )
         self.expanded_ids = updated_exp
         self._tree_initialized = True
+        final_k = (
+            id(self.catalog),
+            self.mode,
+            self.active_dir,
+            self.active_studio_registry if self.mode == "studio" else None,
+            self.filter_idx,
+            self.search_query,
+            self.show_unpicked_plugins,
+            self._tree_initialized,
+            frozenset(self.expanded_ids),
+            self.draft_toml_text if self.mode == "project" else "",
+            id(self.profile) if self.mode == "project" else 0,
+        )
+        self._tree_cache_key = final_k
+        self._tree_cache_nodes = nodes
         return nodes
 
     def selected_tree_node(self) -> TreeNode | None:
@@ -530,6 +802,18 @@ class TuiModel:
     def toggle_tree_node(self) -> None:
         node = self.selected_tree_node()
         if node is None:
+            return
+        if self.mode == "project" and node.kind in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp"):
+            pl_name = (node.key or node.title).split(":", 1)[0]
+            self.status_message = (
+                f"Plugin {pl_name!r} is hidden by `pick` in {node.origin_registry or 'registry'}/catalog.toml "
+                "— press [g] then [i] to include it in pick."
+            )
+            return
+        if self.mode == "project" and node.kind == "external_plugin":
+            self.status_message = (
+                f"{node.title!r} lives in an external Git repository — inspect its Git URL in Preview to add as a marketplace."
+            )
             return
         if self.mode == "studio" or node.section is None or node.key is None:
             self.expand_collapse_tree_node(None)
@@ -782,6 +1066,48 @@ class TuiModel:
         self.studio_needs_rebuild = True
         self.status_message = f"✓ Updated #tags for {target.section}.{target.key} in {reg.name!r}"
         return reg
+
+    def studio_update_marketplace_pick(
+        self,
+        mp_name: str,
+        pick_specs: list[str],
+        *,
+        reg_name: str | None = None,
+    ) -> tuple[RegistrySpec, tuple[str, ...]]:
+        toml_dirs = discover_existing_toml_dirs(self.catalog, self.catalog.home_dir)
+        reg, updated_pick = update_marketplace_pick_in_registry(
+            self.catalog,
+            mp_name=mp_name,
+            pick_specs=pick_specs,
+            reg_name=reg_name,
+            toml_dirs=toml_dirs,
+        )
+        self.reload_from_disk(reload_catalog=True, keep_drafts=True)
+        self.studio_needs_rebuild = True
+        disp_p = ", ".join(updated_pick) if updated_pick else "ALL local plugins"
+        self.status_message = f"✓ Updated pick for {mp_name!r} -> {disp_p} ({reg.name}/catalog.toml · press [P] to rebuild)"
+        return reg, updated_pick
+
+    def studio_toggle_plugin_in_pick(self, node: TreeNode | None = None) -> tuple[RegistrySpec, tuple[str, ...]]:
+        target = node or self.selected_tree_node()
+        if target is None:
+            raise ConfigError("Select a marketplace or plugin to update `pick`.")
+        if target.kind == "external_plugin":
+            raise ConfigError(
+                f"{target.title!r} is an external Git directory entry, not a local plugin inside {target.variant!r}."
+            )
+        if target.kind in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp") and target.variant and target.key:
+            pl_name = target.key.split(":", 1)[0]
+            return self.studio_update_marketplace_pick(target.variant, [f"+{pl_name}"])
+        if target.kind in ("plugin", "plugin_skill", "plugin_mcp") and target.key:
+            pl_name = target.key.split(":", 1)[0] if target.kind != "plugin" else target.key
+            mp_name = target.variant or (
+                self.catalog.skills[target.key].marketplace if target.kind == "plugin_skill" and target.key in self.catalog.skills else None
+            )
+            if not mp_name or mp_name not in self.catalog.marketplaces:
+                raise ConfigError("Could not determine parent marketplace for selected node.")
+            return self.studio_update_marketplace_pick(mp_name, [f"-{pl_name}"])
+        raise ConfigError("Select a plugin or marketplace node to edit `pick = [...]`.")
 
     def studio_set_targets(
         self,
@@ -1357,6 +1683,16 @@ def _build_move_candidates(model: TuiModel, query: str) -> list[_MoveCandidate]:
     return out
 
 
+def _compact_source_label(label: str) -> str:
+    s = label.replace(" · plugin", "").strip()
+    if s == "Global (~)":
+        return "~"
+    for prefix in ("Group (", "Project ("):
+        if s.startswith(prefix) and s.endswith(")"):
+            return s[len(prefix) : -1]
+    return s
+
+
 def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
     if node.kind == "root":
         exp_c = "▼" if node.expanded else "▶"
@@ -1370,6 +1706,13 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
         if node.kind == "marketplace":
             left = f"{indent}{branch_c}🌐 {node.title} {node.subtitle}"
             right = node.origin_registry or ""
+        elif node.kind in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp"):
+            sub = f" {node.subtitle}" if node.subtitle else ""
+            left = f" {indent}{branch_c}[skip] {node.title}{sub}"
+            right = ""
+        elif node.kind == "external_plugin":
+            left = f" {indent}{branch_c}[ext ] {node.title} {node.subtitle}".rstrip()
+            right = ""
         else:
             pin = "*" if node.local_value is not None else " "
             if node.partial_summary:
@@ -1378,17 +1721,28 @@ def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
                 st_b = "[ON ]" if node.enabled else "[off]"
             sub = f" {node.subtitle}" if node.subtitle else ""
             left = f"{pin}{indent}{branch_c}{st_b} {node.title}{sub}"
-            right = node.source_label
+            if node.kind in ("plugin_skill", "plugin_mcp") and node.local_value is None and node.source_label.endswith(" · plugin"):
+                right = ""
+            else:
+                right = node.source_label
     else:
         sub = f" {node.subtitle}" if node.subtitle else ""
         t_s = (" " + " ".join(f"#{t}" for t in node.tags[:2])) if node.tags else ""
         left = f" {indent}{branch_c}{own_c}{node.title}{sub}{t_s}"
         right = f"{{{node.origin_registry}}}" if node.origin_registry else ""
 
+    if right and disp_cols(left) + 2 + disp_cols(right) > width:
+        right = _compact_source_label(right)
+    if disp_cols(left) + (2 + disp_cols(right) if right else 0) > width and "[drivers:" in left:
+        left = left.replace("[drivers:", "[")
+
     if not right or width < 28:
         return _fit(left, width)
-    r_col = max(14, width - len(right) - 1)
-    return _fit(left, r_col - 1).ljust(r_col) + _fit(right, width - r_col)
+    rw = disp_cols(right)
+    r_col = max(14, width - rw)
+    if r_col <= 14 and rw > width - 15:
+        return _fit(left, width)
+    return _pad_cols(left, r_col - 1) + " " + _fit(right, width - r_col)
 
 
 def run_curses_tui(model: TuiModel) -> int:
@@ -1422,6 +1776,7 @@ def run_curses_tui(model: TuiModel) -> int:
         modal_lines: list[str] = []
         modal_wrap: bool = False
         modal_scroll = 0
+        modal_hscroll = 0
 
         history_mode = False
         history_entries: list[dict[str, Any]] = []
@@ -1433,7 +1788,7 @@ def run_curses_tui(model: TuiModel) -> int:
         move_query = ""
         move_filtering = False
 
-        # Studio inline prompt state: ("tags" | "new_rule" | "new_mcp" | "move_reg" | "delete_confirm" | "new_pick")
+        # Studio inline prompt state: ("tags" | "targets" | "new_rule" | "new_mcp" | "move_reg" | "delete_confirm" | "new_pick")
         studio_prompt_kind: str | None = None
         studio_prompt_label = ""
         studio_prompt_buf = ""
@@ -1565,6 +1920,55 @@ def run_curses_tui(model: TuiModel) -> int:
             finally:
                 tmp_p.unlink(missing_ok=True)
 
+        def _render_preview_pane(y_top: int, y_bot: int, rx: int, pane_w: int, *, is_studio_mode: bool) -> None:
+            avail_h = y_bot - y_top
+            if avail_h <= 1 or pane_w < 16:
+                return
+            raw_hdr, _, _, is_ed, raw_prev_lines = model.tree_node_header_and_preview()
+            title_wrapped = wrap_lines_to_width(raw_hdr[:1], pane_w)
+            rest_hdr_wrapped = wrap_lines_to_width(raw_hdr[1:], pane_w)
+            wrapped_prev = wrap_lines_to_width(raw_prev_lines, pane_w)
+
+            y_cur = y_top
+            max_hdr_rows = max(1, min(len(title_wrapped) + len(rest_hdr_wrapped), max(2, avail_h // 2)))
+            combined_hdr = [*title_wrapped, *rest_hdr_wrapped][:max_hdr_rows]
+            for idx, ln in enumerate(combined_hdr):
+                _safe_addstr(
+                    stdscr,
+                    y_cur,
+                    rx,
+                    ln,
+                    (c_warn if is_studio_mode else c_title) if idx < len(title_wrapped) else 0,
+                )
+                y_cur += 1
+
+            if y_cur < y_bot:
+                avail_prev_h = max(1, y_bot - (y_cur + 1))
+                total_p = len(wrapped_prev)
+                max_ps = max(0, total_p - avail_prev_h)
+                model.preview_scroll = max(0, min(model.preview_scroll, max_ps))
+                end_line = min(total_p, model.preview_scroll + avail_prev_h)
+                pos_full = (
+                    f"lines {model.preview_scroll + 1}-{end_line}/{total_p}"
+                    if total_p > avail_prev_h
+                    else f"{total_p} lines"
+                )
+                pos_short = f"{model.preview_scroll + 1}-{end_line}/{total_p}" if total_p > avail_prev_h else f"{total_p}L"
+                ed_full = " · [o] edit" if is_ed else " · 🔒 read-only"
+                ed_short = " · [o]" if is_ed else " · 🔒"
+                div_core = _pick_fitting(
+                    pane_w,
+                    f"── Preview ({pos_full}) · [J/K] scroll · [Tab] layout{ed_full} ",
+                    f"── Preview ({pos_full}) · [J/K] scroll{ed_full} ",
+                    f"── Preview ({pos_short}) · [J/K]{ed_short} ",
+                    f"── {pos_short} [J/K] ",
+                )
+                div = div_core + ("─" * max(0, pane_w - disp_cols(div_core)))
+                _safe_addstr(stdscr, y_cur, rx, div, c_dim)
+                y_cur += 1
+                for idx, ln in enumerate(wrapped_prev[model.preview_scroll : end_line]):
+                    _safe_addstr(stdscr, y_cur + idx, rx, ln)
+
         while True:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
@@ -1579,14 +1983,14 @@ def run_curses_tui(model: TuiModel) -> int:
             home = model.catalog.home_dir
             is_studio = model.mode == "studio"
 
-            # ── Header Rows 0..3 (Contrasting Project Mode vs Registry Studio Mode) ──
+            # ── Header Rows 0..3 (Responsive, zero-clipping Project Mode vs Registry Studio Mode) ──
             if not is_studio:
                 dirty_set = set(model.dirty_files())
                 chain = model.scope_chain()
                 is_parent_edit = model.active_dir != model.launch_dir
                 _safe_addstr(stdscr, 0, 1, "LAYERS ", c_dim | curses.A_BOLD)
-                mode_hint = "[[/]] layer · [g] Registry Studio"
-                pill_specs: list[tuple[str, str, bool, bool]] = []
+                mode_hint = _pick_fitting(max(0, w // 3), "[[/]] layer · [g] Registry Studio", "[[/]] · [g] Studio", "")
+                pill_specs: list[tuple[str, str, str, bool, bool]] = []
                 for idx, d in enumerate(chain, start=1):
                     role, name = model.layer_role_and_name(d)
                     is_act = d == model.active_dir
@@ -1594,31 +1998,42 @@ def run_curses_tui(model: TuiModel) -> int:
                     star = " *" if is_drt else ""
                     full_lbl = f" ● {idx}: {role} ({name}){star} " if is_act else f"[ {idx}: {role} ({name}){star} ]"
                     short_lbl = f" ● {role}: {name}{star} " if is_act else f"[{name}{star}]"
-                    pill_specs.append((full_lbl, short_lbl, is_act, is_drt))
-                full_total_w = 8 + sum(len(p[0]) for p in pill_specs) + 5 * max(0, len(pill_specs) - 1)
-                use_compact = full_total_w > (w - len(mode_hint) - 4)
+                    tiny_lbl = f" ● {name}{star} " if is_act else f"[{name}{star}]"
+                    pill_specs.append((full_lbl, short_lbl, tiny_lbl, is_act, is_drt))
+                avail_pill_w = w - 9 - (disp_cols(mode_hint) + 3 if mode_hint else 1)
+                full_total_w = sum(disp_cols(p[0]) for p in pill_specs) + 5 * max(0, len(pill_specs) - 1)
+                short_total_w = sum(disp_cols(p[1]) for p in pill_specs) + 3 * max(0, len(pill_specs) - 1)
+                tier = 0 if full_total_w <= avail_pill_w else (1 if short_total_w <= avail_pill_w else 2)
+                sep_s = " ──▶ " if tier == 0 else " ▶ "
                 px = 8
-                for p_i, (full_lbl, short_lbl, is_act, is_drt) in enumerate(pill_specs):
-                    if p_i > 0:
-                        _safe_addstr(stdscr, 0, px, " ──▶ ", c_dim)
-                        px += 5
-                    lbl = short_lbl if use_compact else full_lbl
+                max_px = w - (disp_cols(mode_hint) + 3 if mode_hint else 2)
+                for p_i, p_tuple in enumerate(pill_specs):
+                    lbl = p_tuple[tier]
+                    is_act, is_drt = p_tuple[3], p_tuple[4]
+                    sep_w = disp_cols(sep_s) if p_i > 0 else 0
+                    if px + sep_w + disp_cols(lbl) > max_px and not is_act:
+                        continue
+                    if p_i > 0 and px + sep_w < max_px:
+                        _safe_addstr(stdscr, 0, px, sep_s, c_dim)
+                        px += sep_w
                     p_attr = ((c_warn if is_parent_edit else c_on) | curses.A_REVERSE) if is_act else (c_warn if is_drt else c_dim)
                     _safe_addstr(stdscr, 0, px, lbl, p_attr)
-                    px += len(lbl)
-                if w > px + len(mode_hint) + 3:
-                    _safe_addstr(stdscr, 0, w - len(mode_hint) - 2, mode_hint, c_dim)
+                    px += disp_cols(lbl)
+                if mode_hint and w > px + disp_cols(mode_hint) + 2:
+                    _safe_addstr(stdscr, 0, w - disp_cols(mode_hint) - 2, mode_hint, c_dim)
 
                 act_role, act_name = model.layer_role_and_name(model.active_dir)
                 act_toml_disp = short_home_path(model.active_toml_path, home)
                 if is_parent_edit:
                     cnt = model.affected_project_count(model.active_dir)
                     _, launch_name = model.layer_role_and_name(model.launch_dir)
-                    banner = (
-                        f" ⚠ EDITING {act_role} LAYER: {act_name} · File: {act_toml_disp} "
-                        f"(affects {cnt} project(s) · ']' for {launch_name}) "
+                    banner = _pick_fitting(
+                        max(1, w - 1),
+                        f" ⚠ EDITING {act_role} LAYER: {act_name} · File: {act_toml_disp} (affects {cnt} project(s) · ']' for {launch_name}) ",
+                        f" ⚠ EDITING {act_role}: {act_toml_disp} ({cnt} proj · ']' -> {launch_name}) ",
+                        f" ⚠ {act_role}: {act_toml_disp} ({cnt} proj) ",
                     )
-                    _safe_addstr(stdscr, 1, 0, banner.ljust(max(1, w - 1)), c_warn | curses.A_REVERSE)
+                    _safe_addstr(stdscr, 1, 0, _pad_cols(banner, max(1, w - 1)), c_warn | curses.A_REVERSE)
                 else:
                     scope_note = (
                         "global machine base"
@@ -1629,58 +2044,133 @@ def run_curses_tui(model: TuiModel) -> int:
                             else "local project scope"
                         )
                     )
-                    _safe_addstr(stdscr, 1, 1, f"PROJECT MODE: {act_role} ({act_name}) · File: {act_toml_disp} ({scope_note})", c_title)
+                    row1_txt = _pick_fitting(
+                        max(1, w - 2),
+                        f"PROJECT MODE: {act_role} ({act_name}) · File: {act_toml_disp} ({scope_note})",
+                        f"{act_role} ({act_name}) · {act_toml_disp} ({scope_note})",
+                        f"{act_role}: {act_toml_disp}",
+                    )
+                    _safe_addstr(stdscr, 1, 1, row1_txt, c_title)
             else:
                 # High-contrast Amber/Yellow header for REGISTRY STUDIO
-                _safe_addstr(stdscr, 0, 1, " ★ REGISTRY STUDIO ★ ", c_studio)
-                px = 23
+                studio_badge = _pick_fitting(w // 2, " ★ REGISTRY STUDIO ★ ", " ★ STUDIO ★ ")
+                _safe_addstr(stdscr, 0, 1, studio_badge, c_studio)
+                px = 1 + disp_cols(studio_badge) + 1
                 act_reg = model.active_studio_registry
-                reg_Hint = "[[/]] registry · [g] Project TUI"
-                pills: list[tuple[str, bool]] = [(f" ● ALL (merged) " if act_reg is None else "[ ALL ]", act_reg is None)]
+                reg_hint = _pick_fitting(max(0, w // 3), "[[/]] registry · [g] Project TUI", "[[/]] · [g] Project", "")
+                pills: list[tuple[str, str, bool]] = [
+                    (
+                        " ● ALL (merged) " if act_reg is None else "[ ALL ]",
+                        " ● ALL " if act_reg is None else "[ALL]",
+                        act_reg is None,
+                    )
+                ]
                 for rspec in model.catalog.registries:
                     is_sel_r = act_reg == rspec.name
-                    git_star = "*" if git_is_dirty(rspec.root_dir) else ""
+                    git_star = "*" if model.registry_is_git_dirty(rspec.root_dir) else ""
                     def_star = "★" if rspec.is_default_write else ""
                     suffix = f" {def_star}{git_star}".rstrip()
-                    lbl = (
-                        f" ● {rspec.priority}:{rspec.name}{suffix} "
-                        if is_sel_r
-                        else f"[ {rspec.priority}:{rspec.name}{suffix} ]"
-                    )
-                    pills.append((lbl, is_sel_r))
-                for lbl, is_sel_r in pills:
+                    full_p = f" ● {rspec.priority}:{rspec.name}{suffix} " if is_sel_r else f"[ {rspec.priority}:{rspec.name}{suffix} ]"
+                    short_p = f" ● {rspec.name}{git_star} " if is_sel_r else f"[{rspec.name}{git_star}]"
+                    pills.append((full_p, short_p, is_sel_r))
+                max_px = w - (disp_cols(reg_hint) + 3 if reg_hint else 2)
+                full_pw = sum(disp_cols(p[0]) + 1 for p in pills)
+                use_short_p = (px + full_pw) > max_px
+                for full_p, short_p, is_sel_r in pills:
+                    lbl = short_p if use_short_p else full_p
+                    if px + disp_cols(lbl) > max_px and not is_sel_r:
+                        continue
                     _safe_addstr(stdscr, 0, px, lbl, c_studio if is_sel_r else c_warn)
-                    px += len(lbl) + 1
-                if w > px + len(reg_Hint) + 2:
-                    _safe_addstr(stdscr, 0, w - len(reg_Hint) - 2, reg_Hint, c_dim)
+                    px += disp_cols(lbl) + 1
+                if reg_hint and w > px + disp_cols(reg_hint) + 2:
+                    _safe_addstr(stdscr, 0, w - disp_cols(reg_hint) - 2, reg_hint, c_dim)
 
                 def_w = model.catalog.default_write_registry(act_reg)
-                reb_note = " · ⚠ REBUILD PENDING ([P] Apply)" if model.studio_needs_rebuild else ""
-                sub_banner = (
-                    f"✎ Native (Rules, MCP, Policy) = editable in $EDITOR   │   "
-                    f"🔒 Marketplaces (Plugins, Skills) = read-only   │   Write target: {def_w.name}{reb_note}"
+                reb_full = " · ⚠ REBUILD PENDING ([P] Apply)" if model.studio_needs_rebuild else ""
+                reb_short = " · ⚠ [P] Rebuild" if model.studio_needs_rebuild else ""
+                sub_banner = _pick_fitting(
+                    max(1, w - 2),
+                    f"✎ Native (Rules, MCP, Policy) = editable in $EDITOR   │   🔒 Marketplaces (Plugins, Skills) = read-only   │   Write target: {def_w.name}{reb_full}",
+                    f"✎ Native = editable   │   🔒 Marketplaces = read-only   │   Write: {def_w.name}{reb_short}",
+                    f"✎ Editable  │  🔒 Read-only  │  Write: {def_w.name}{reb_short}",
                 )
                 _safe_addstr(stdscr, 1, 1, sub_banner, c_warn)
 
             _safe_addstr(stdscr, 2, 0, "─" * max(1, w - 1), c_dim)
 
-            # Row 3: Quick Tree Section Jump Bar + Filter / Search
-            jump_txt = (
-                "Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config   ·   [→/←] Expand/Collapse  [z/Z] Fold/Unfold"
-                if is_studio
-                else "Jump: [1] Plugins  [2] MCP  [3] Rules   ·   [→/←] Expand/Collapse  [z/Z] Fold/Unfold"
-            )
+            # Row 3: Quick Tree Section Jump Bar + Filter / Search (guaranteed non-overlapping)
+            eff_layout = model.effective_layout(w, h)
+            lay_tag = {"split": "Split", "stacked": "Stack", "tree": "Tree"}[eff_layout]
+            flt_bits: list[str] = []
+            if model.show_unpicked_plugins:
+                flt_bits.append("AllMP:ON")
+            if not is_studio:
+                flt_bits.append(f"Filter:{model.current_filter}")
+            if model.search_query or search_editing:
+                flt_bits.append(f"/{model.search_query}")
+            flt_raw = "  ".join(flt_bits)
+            flt_info = _fit(flt_raw, max(16, w // 3)) if flt_raw else ""
+            jump_avail = max(20, w - 2 - (disp_cols(flt_info) + 3 if flt_info else 0))
+            if is_studio:
+                jump_txt = _pick_fitting(
+                    jump_avail,
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config  ·  [a] All MP  [z/Z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules [4] Config · [a] AllMP · [Tab] {lay_tag}",
+                    f"[1..4] Jump · [a] AllMP · [Tab] {lay_tag}",
+                )
+            else:
+                jump_txt = _pick_fitting(
+                    jump_avail,
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z/Z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules · [a] AllMP · [Tab] {lay_tag}",
+                    f"[1..3] Jump · [a] AllMP · [Tab] {lay_tag}",
+                )
             _safe_addstr(stdscr, 3, 1, jump_txt, c_dim)
-            flt_info = (
-                (f"Filter:{model.current_filter}  " if not is_studio else "")
-                + (f"/{model.search_query}" if model.search_query or search_editing else "")
-            ).strip()
             if flt_info:
-                _safe_addstr(stdscr, 3, max(2, w - len(flt_info) - 2), flt_info, c_warn)
+                _safe_addstr(stdscr, 3, max(2, w - disp_cols(flt_info) - 2), flt_info, c_warn)
             _safe_addstr(stdscr, 4, 0, "─" * max(1, w - 1), c_dim)
 
+            # Pre-compute status / prompt rows at bottom (wraps errors/status up to 2 lines so nothing clips!)
+            status_lines: list[str] = []
+            status_attr = c_warn if is_studio else c_title
+            if quit_prompt:
+                d_names = ", ".join(short_home_path(p, home) for p in model.dirty_files())
+                q_msg = f"Unsaved edits ({d_names}): [s] Save TOML  [p] Save & Apply  [d] Don't Save  [Esc] Cancel"
+                status_lines = wrap_lines_to_width([q_msg], max(20, w - 2))[:2]
+                status_attr = c_warn
+            elif studio_prompt_kind is not None:
+                hint_s = "  (Enter confirm, Esc cancel)"
+                core_in = f"{studio_prompt_label}{studio_prompt_buf}█"
+                if disp_cols(core_in) + disp_cols(hint_s) <= w - 2:
+                    status_lines = [core_in + hint_s]
+                else:
+                    status_lines = [_tail_fit(core_in, max(12, w - 2))]
+                status_attr = c_warn
+            elif search_editing:
+                core_s = f"Search: /{model.search_query}█"
+                hint_s = "  (Enter done, Esc clear)"
+                status_lines = [
+                    core_s + hint_s
+                    if disp_cols(core_s) + disp_cols(hint_s) <= w - 2
+                    else _tail_fit(core_s, max(12, w - 2))
+                ]
+                status_attr = c_title
+            elif not is_studio and model.policy_error:
+                status_lines = wrap_lines_to_width([f"✗ {model.policy_error}"], max(20, w - 2))[:2]
+                status_attr = c_err
+            elif not is_studio and any(d.hard for d in model.profile.missing_deps):
+                miss = ", ".join(d.target for d in model.profile.missing_deps if d.hard)
+                status_lines = wrap_lines_to_width(
+                    [f"⚠ Missing required dependencies: {miss}  ([d] auto-add)"], max(20, w - 2)
+                )[:2]
+                status_attr = c_warn
+            elif model.status_message:
+                status_lines = wrap_lines_to_width([model.status_message], max(20, w - 2))[:2]
+
+            status_row_cnt = max(1, len(status_lines))
+            footer_div_y = h - 2 - status_row_cnt
             body_top = 5
-            body_bottom = h - 3
+            body_bottom = max(body_top + 1, footer_div_y)
             body_h = max(1, body_bottom - body_top)
 
             if move_mode:
@@ -1689,9 +2179,13 @@ def run_curses_tui(model: TuiModel) -> int:
                 m_hdr = f"Move {r_name} from {short_home_path(model.active_toml_path, home)}"
                 _safe_addstr(stdscr, body_top, 2, m_hdr, c_title)
                 sub_h = (
-                    f"Filter: /{move_query}█"
+                    _tail_fit(f"Filter: /{move_query}█", max(20, w - 4))
                     if move_filtering
-                    else "[↑/↓] select  [Enter] move to parent/checked  [Space] check child  [a] select all  [/] filter  [Esc] cancel"
+                    else _pick_fitting(
+                        max(20, w - 4),
+                        "[↑/↓] select  [Enter] move to parent/checked  [Space] check child  [a] select all  [/] filter  [Esc] cancel",
+                        "[↑/↓] select  [Enter] move  [Space] check  [a] all  [/] filter  [Esc] cancel",
+                    )
                 )
                 _safe_addstr(stdscr, body_top + 1, 2, sub_h, c_warn if move_filtering else c_dim)
                 cands = _build_move_candidates(model, move_query)
@@ -1705,10 +2199,15 @@ def run_curses_tui(model: TuiModel) -> int:
                         idx = start + vi
                         sel = curses.A_REVERSE if idx == move_cursor else 0
                         prefix = "  [↑ Promote ] " if cand.kind == "up" else f"  [{'x' if cand.path in move_checked else ' '} PushDown] "
-                        _safe_addstr(stdscr, body_top + 3 + vi, 2, (prefix + cand.label).ljust(max(1, w - 4)), sel)
+                        _safe_addstr(stdscr, body_top + 3 + vi, 2, _pad_cols(prefix + cand.label, max(1, w - 4)), sel)
 
             elif history_mode:
-                _safe_addstr(stdscr, body_top, 2, "Client & Layer Write History ([↑/↓] select, [Enter] details, [R] restore, [Esc] back)", c_title)
+                h_hdr = _pick_fitting(
+                    max(20, w - 4),
+                    "Client & Layer Write History ([↑/↓] select, [Enter] details, [R] restore, [Esc] back)",
+                    "Write History ([↑/↓] select, [Enter] details, [R] restore, [Esc] back)",
+                )
+                _safe_addstr(stdscr, body_top, 2, h_hdr, c_title)
                 if not history_entries:
                     _safe_addstr(stdscr, body_top + 2, 4, "No history entries for this scope yet.", c_dim)
                 else:
@@ -1720,27 +2219,52 @@ def run_curses_tui(model: TuiModel) -> int:
                         files_cnt = len(entry.get("files", []))
                         rest = f" <- {entry['restores']}" if entry.get("restores") else ""
                         line = f" {entry['id']}  [{entry['status']}]  {entry['action']:<12}  {files_cnt} file(s){rest} "
-                        _safe_addstr(stdscr, body_top + 2 + r_idx, 2, line.ljust(max(1, w - 4)), sel)
+                        _safe_addstr(stdscr, body_top + 2 + r_idx, 2, _pad_cols(line, max(1, w - 4)), sel)
 
             elif modal_title is not None:
-                _safe_addstr(stdscr, body_top, 2, f"{modal_title}  ([↑/↓/PgUp/PgDn] scroll, [Esc/q] close)", c_title)
-                disp_modal = wrap_lines_to_width(modal_lines, max(20, w - 5)) if modal_wrap else modal_lines
+                pane_mw = max(20, w - 4)
+                disp_modal = wrap_lines_to_width(modal_lines, pane_mw) if modal_wrap else modal_lines
+                max_line_w = max((disp_cols(ln) for ln in disp_modal), default=0)
+                max_hscroll = 0 if modal_wrap else max(0, max_line_w - pane_mw)
+                modal_hscroll = max(0, min(modal_hscroll, max_hscroll))
+                pan_hint = ", [←/→] pan" if max_hscroll > 0 else ""
+                _safe_addstr(
+                    stdscr,
+                    body_top,
+                    2,
+                    f"{modal_title}  ([↑/↓/PgUp/PgDn] scroll{pan_hint}, [Esc/q] close)",
+                    c_title,
+                )
                 max_scroll = max(0, len(disp_modal) - (body_h - 2))
                 modal_scroll = max(0, min(modal_scroll, max_scroll))
                 for idx, ln in enumerate(disp_modal[modal_scroll : modal_scroll + body_h - 2]):
-                    _safe_addstr(stdscr, body_top + 2 + idx, 2, ln)
+                    out_ln = ln if modal_wrap else _slice_cols(ln, modal_hscroll, pane_mw)
+                    _safe_addstr(stdscr, body_top + 2 + idx, 2, out_ln)
 
             else:
-                split_x = min(64, max(46, int(w * 0.45))) if w >= 96 else w
                 nodes = model.tree_nodes()
                 if nodes:
                     model.tree_cursor = max(0, min(model.tree_cursor, len(nodes) - 1))
-                start = max(0, model.tree_cursor - body_h + 2) if nodes else 0
 
+                if eff_layout == "split":
+                    split_x = max(44, min(w - 40, int(w * model.split_ratio)))
+                    tree_h = body_h
+                    avail_w = max(12, split_x - 2)
+                elif eff_layout == "stacked":
+                    split_x = w
+                    tree_h = max(5, int(body_h * 0.56))
+                    if body_h - tree_h < 5:
+                        tree_h = body_h
+                    avail_w = max(12, w - 2)
+                else:
+                    split_x = w
+                    tree_h = body_h
+                    avail_w = max(12, w - 2)
+
+                start = max(0, model.tree_cursor - tree_h + 2) if nodes else 0
                 if not nodes:
                     _safe_addstr(stdscr, body_top + 1, 3, "No items match the current filter.", c_dim)
-                avail_w = max(12, split_x - 2)
-                for vis_i, node in enumerate(nodes[start : start + body_h]):
+                for vis_i, node in enumerate(nodes[start : start + tree_h]):
                     idx = start + vis_i
                     is_sel = idx == model.tree_cursor
                     rendered_ln = _format_tree_left_line(node, model.mode, avail_w)
@@ -1749,77 +2273,50 @@ def run_curses_tui(model: TuiModel) -> int:
                     elif node.kind == "root":
                         attr = c_warn if is_studio else c_title
                     elif not is_studio:
-                        attr = c_on if (node.enabled or node.partial_summary) else (c_dim if node.kind == "marketplace" else 0)
+                        is_dim_kind = node.kind in (
+                            "marketplace",
+                            "unpicked_plugin",
+                            "unpicked_skill",
+                            "unpicked_mcp",
+                            "external_plugin",
+                        )
+                        attr = c_on if (node.enabled or node.partial_summary) else (c_dim if is_dim_kind else 0)
                     else:
                         attr = c_native if node.is_native else c_dim
-                    _safe_addstr(stdscr, body_top + vis_i, 1, rendered_ln.ljust(avail_w), attr)
+                    _safe_addstr(stdscr, body_top + vis_i, 1, _pad_cols(rendered_ln, avail_w), attr)
 
-                # Right Panel: Wrapped Metadata + Live Content Preview
-                if w >= 96:
+                if eff_layout == "split":
                     for ry in range(body_top, body_bottom):
                         _safe_addstr(stdscr, ry, split_x, "│", c_dim)
                     rx = split_x + 2
                     pane_w = max(20, w - rx - 2)
+                    _render_preview_pane(body_top, body_bottom, rx, pane_w, is_studio_mode=is_studio)
+                elif eff_layout == "stacked" and tree_h < body_h:
+                    sep_y = body_top + tree_h
+                    _safe_addstr(stdscr, sep_y, 0, "─" * max(1, w - 1), c_dim)
+                    _render_preview_pane(sep_y + 1, body_bottom, 2, max(20, w - 4), is_studio_mode=is_studio)
 
-                    raw_hdr, _, _, is_ed, raw_prev_lines = model.tree_node_header_and_preview()
-                    title_wrapped = wrap_lines_to_width(raw_hdr[:1], pane_w)
-                    rest_hdr_wrapped = wrap_lines_to_width(raw_hdr[1:], pane_w)
-                    wrapped_prev = wrap_lines_to_width(raw_prev_lines, pane_w)
+            # Footer prompt & responsive shortcut bar
+            _safe_addstr(stdscr, footer_div_y, 0, "─" * max(1, w - 1), c_dim)
+            for s_idx, s_ln in enumerate(status_lines):
+                _safe_addstr(stdscr, footer_div_y + 1 + s_idx, 1, s_ln, status_attr)
 
-                    y_cur = body_top
-                    max_hdr_rows = max(2, min(len(title_wrapped) + len(rest_hdr_wrapped), body_h // 2))
-                    combined_hdr = [*title_wrapped, *rest_hdr_wrapped][:max_hdr_rows]
-                    for idx, ln in enumerate(combined_hdr):
-                        _safe_addstr(stdscr, y_cur, rx, ln, (c_warn if is_studio else c_title) if idx < len(title_wrapped) else 0)
-                        y_cur += 1
-
-                    if y_cur < body_bottom - 1:
-                        avail_prev_h = max(1, body_bottom - (y_cur + 1))
-                        total_p = len(wrapped_prev)
-                        max_ps = max(0, total_p - avail_prev_h)
-                        model.preview_scroll = max(0, min(model.preview_scroll, max_ps))
-                        end_line = min(total_p, model.preview_scroll + avail_prev_h)
-                        pos_tag = (
-                            f"lines {model.preview_scroll + 1}-{end_line}/{total_p}"
-                            if total_p > avail_prev_h
-                            else f"{total_p} lines"
-                        )
-                        ed_hint = " · [o] edit" if is_ed else " · 🔒 read-only"
-                        div_core = f"── Preview ({pos_tag}) · [J/K] scroll{ed_hint} "
-                        div = div_core + ("─" * max(0, pane_w - len(div_core)))
-                        _safe_addstr(stdscr, y_cur, rx, div, c_dim)
-                        y_cur += 1
-                        for idx, ln in enumerate(wrapped_prev[model.preview_scroll : end_line]):
-                            _safe_addstr(stdscr, y_cur + idx, rx, ln)
-
-            # Footer prompt & shortcut bar
-            _safe_addstr(stdscr, h - 3, 0, "─" * max(1, w - 1), c_dim)
-            if quit_prompt:
-                d_names = ", ".join(short_home_path(p, home) for p in model.dirty_files())
-                _safe_addstr(
-                    stdscr,
-                    h - 2,
-                    1,
-                    f"Unsaved edits ({d_names}): [s] Save TOML  [p] Save & Apply  [d] Don't Save  [Esc] Cancel",
-                    c_warn,
+            if is_studio:
+                footer_keys = _pick_fitting(
+                    max(20, w - 2),
+                    "[o] Edit  [e] TOML  [n] New  [t] Tags  [T] Drivers  [m] Move  [x] Del  [[/]] Reg  [P] Rebuild  [Tab] Layout  [g] Project  [?] Help  [Q] Quit",
+                    "[o] Edit [e] TOML [n] New [t/T] Meta [m/x] Mv/Del [[/]] Reg [P] Rebuild [g] Proj [?] Help [Q] Quit",
+                    "[o/e] Edit [n] New [t/T] Meta [P] Rebuild [Tab] View [g] Proj [?] Help [Q] Quit",
+                    "[o] Edit [n] New [P] Rebuild [g] Proj [?] Help [Q] Quit",
                 )
-            elif studio_prompt_kind is not None:
-                _safe_addstr(stdscr, h - 2, 1, f"{studio_prompt_label}{studio_prompt_buf}█  (Enter confirm, Esc cancel)", c_warn)
-            elif search_editing:
-                _safe_addstr(stdscr, h - 2, 1, f"Search: /{model.search_query}█  (Enter done, Esc clear)", c_title)
-            elif not is_studio and model.policy_error:
-                _safe_addstr(stdscr, h - 2, 1, f"✗ {model.policy_error}", c_err)
-            elif not is_studio and any(d.hard for d in model.profile.missing_deps):
-                miss = ", ".join(d.target for d in model.profile.missing_deps if d.hard)
-                _safe_addstr(stdscr, h - 2, 1, f"⚠ Missing required dependencies: {miss}  ([d] auto-add)", c_warn)
-            elif model.status_message:
-                _safe_addstr(stdscr, h - 2, 1, model.status_message, c_warn if is_studio else c_title)
-
-            footer_keys = (
-                "[o] Edit  [e] TOML  [n] New  [t] Tags  [T] Drivers  [m] Move  [x] Del  [[/]] Reg  [P] Rebuild  [g] Project  [?] Help  [Q] Quit"
-                if is_studio
-                else "[Space] Toggle  [→/←] Tree  [m] Move  [[/]] Layer  [o] Edit  [S] Diagram  [v] Diff  [P] Apply  [g] Studio  [?] Help  [Q] Quit"
-            )
+            else:
+                footer_keys = _pick_fitting(
+                    max(20, w - 2),
+                    "[Space] Toggle  [→/←] Tree  [m] Move  [[/]] Layer  [o] Edit  [S] Diagram  [v] Diff  [P] Apply  [Tab] Layout  [g] Studio  [?] Help  [Q] Quit",
+                    "[Space] Toggle [m] Move [[/]] Layer [o] Edit [S] Diag [v] Diff [P] Apply [g] Studio [?] Help [Q] Quit",
+                    "[Space] Toggle [m] Move [[/]] Layer [S/v] Info [P] Apply [g] Studio [?] Help [Q] Quit",
+                    "[Space] Toggle [[/]] Layer [P] Apply [g] Studio [?] Help [Q] Quit",
+                )
             _safe_addstr(stdscr, h - 1, 1, footer_keys, c_dim)
             stdscr.refresh()
 
@@ -1875,6 +2372,11 @@ def run_curses_tui(model: TuiModel) -> int:
                         elif kind_now == "targets":
                             drv_list = [x.strip() for x in val_s.replace(",", " ").split() if x.strip()]
                             model.studio_set_targets(drv_list)
+                        elif kind_now == "mp_pick":
+                            sel_n = model.selected_tree_node()
+                            if sel_n and sel_n.kind == "marketplace" and sel_n.key:
+                                p_list = [x.strip() for x in val_s.replace(",", " ").split() if x.strip()]
+                                model.studio_update_marketplace_pick(sel_n.key, p_list or ["all"])
                         elif kind_now == "move_reg" and val_s:
                             reg_names = [r.name for r in model.catalog.registries]
                             picked_reg = reg_names[int(val_s) - 1] if (val_s.isdigit() and 1 <= int(val_s) <= len(reg_names)) else val_s
@@ -2013,6 +2515,7 @@ def run_curses_tui(model: TuiModel) -> int:
             if modal_title is not None:
                 if key in ("\x1b", "q", "Q", "s", "S", "v", "?"):
                     modal_title = None
+                    modal_hscroll = 0
                 elif key in (curses.KEY_UP, "k"):
                     modal_scroll = max(0, modal_scroll - 1)
                 elif key in (curses.KEY_DOWN, "j"):
@@ -2021,6 +2524,10 @@ def run_curses_tui(model: TuiModel) -> int:
                     modal_scroll = max(0, modal_scroll - max(1, body_h - 4))
                 elif key == curses.KEY_NPAGE:
                     modal_scroll += max(1, body_h - 4)
+                elif not modal_wrap and key in (curses.KEY_RIGHT, "l"):
+                    modal_hscroll += 8
+                elif not modal_wrap and key in (curses.KEY_LEFT, "h"):
+                    modal_hscroll = max(0, modal_hscroll - 8)
                 continue
 
             # 6. Main Tree Navigation & Mode Actions
@@ -2037,6 +2544,14 @@ def run_curses_tui(model: TuiModel) -> int:
                         model.status_message = "Cleared search filter."
                 elif key == "g":
                     model.switch_mode()
+                elif key in ("a", "A"):
+                    model.toggle_show_unpicked_plugins()
+                elif key == "\t":
+                    model.cycle_layout_mode()
+                elif key == "<":
+                    model.adjust_split_ratio(-0.05)
+                elif key == ">":
+                    model.adjust_split_ratio(0.05)
                 elif key in (curses.KEY_UP, "k"):
                     model.move_tree_cursor(-1)
                 elif key in (curses.KEY_DOWN, "j"):
@@ -2066,6 +2581,7 @@ def run_curses_tui(model: TuiModel) -> int:
                     modal_lines = list(STUDIO_HELP_LINES if is_studio else PROJECT_HELP_LINES)
                     modal_wrap = True
                     modal_scroll = 0
+                    modal_hscroll = 0
                 elif key in ("\n", "\r") or key == curses.KEY_ENTER:
                     sel_n = model.selected_tree_node()
                     if sel_n and sel_n.has_children:
@@ -2076,6 +2592,7 @@ def run_curses_tui(model: TuiModel) -> int:
                         modal_lines = [*hdr_l, "", "── Content Preview ──", *prev_l]
                         modal_wrap = True
                         modal_scroll = 0
+                        modal_hscroll = 0
                 elif key == "o":
                     fp, ln = model.studio_check_editable()
                     _open_validated_file_in_editor(fp, ln)
@@ -2108,11 +2625,13 @@ def run_curses_tui(model: TuiModel) -> int:
                         modal_lines = model.render_overview_lines()
                         modal_wrap = False
                         modal_scroll = 0
+                        modal_hscroll = 0
                     elif key == "v":
                         modal_title = f"Pending File Changes ({CLI_NAME} diff)"
                         modal_lines = model.render_diff_lines()
                         modal_wrap = True
                         modal_scroll = 0
+                        modal_hscroll = 0
                     elif key == "m":
                         sel_n = model.selected_tree_node()
                         if sel_n is None or sel_n.section is None or sel_n.key is None:
@@ -2163,6 +2682,15 @@ def run_curses_tui(model: TuiModel) -> int:
                         studio_prompt_kind = "targets"
                         studio_prompt_label = f"Drivers for {sel_n.section}.{sel_n.key} (agy, codex, claude; 'all' resets): "
                         studio_prompt_buf = ", ".join(sel_n.targets)
+                    elif key == "i":
+                        sel_n = model.selected_tree_node()
+                        if sel_n is not None and sel_n.kind == "marketplace" and sel_n.key:
+                            mp_obj = model.catalog.marketplaces[sel_n.key]
+                            studio_prompt_kind = "mp_pick"
+                            studio_prompt_label = f"Pick plugins for {sel_n.key} (comma-separated, or 'all' for all): "
+                            studio_prompt_buf = ", ".join(mp_obj.pick) if mp_obj.pick else "all"
+                        else:
+                            model.studio_toggle_plugin_in_pick(sel_n)
                     elif key == "m":
                         sel_n = model.selected_tree_node()
                         if sel_n is None or not sel_n.is_native or sel_n.section not in ("rules", "mcp"):

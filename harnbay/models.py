@@ -160,6 +160,8 @@ class MarketplaceSource:
     origin_registry: str = "default"
     overridden_registries: tuple[str, ...] = ()
     is_native: bool = False
+    total_local_plugins: int = 0
+    unpicked_plugins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

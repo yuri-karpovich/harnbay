@@ -57,16 +57,92 @@ def copy_tree_clean(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=_ignore, dirs_exist_ok=True)
 
 
+def _virtual_tree_digest(
+    entries: dict[str, bytes | tuple[int, bytes] | Path],
+    ignore_extra: set[str] | None = None,
+) -> str:
+    """Compute the exact `dir_digest` of a staged directory directly in memory without copying files to `/tmp`."""
+    skip = IGNORED_NAMES | (ignore_extra or set())
+    virtual_files: dict[str, tuple[str, bytes]] = {}
+
+    for rel_prefix, item in entries.items():
+        clean_prefix = rel_prefix.strip("/")
+        if isinstance(item, bytes):
+            virtual_files[clean_prefix] = ("F:0:", item)
+            continue
+        if isinstance(item, tuple):
+            fmode, fbytes = item
+            virtual_files[clean_prefix] = (f"F:{fmode & 0o111}:", fbytes)
+            continue
+        if item.is_file() or item.is_symlink():
+            if item.is_symlink():
+                virtual_files[clean_prefix] = ("L:", os.readlink(item).encode("utf-8"))
+            else:
+                mode = stat.S_IMODE(item.stat().st_mode)
+                virtual_files[clean_prefix] = (f"F:{mode & 0o111}:", item.read_bytes())
+            continue
+        if not item.is_dir():
+            continue
+        for root, dirs, files in os.walk(item):
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            for fn in sorted(files):
+                if fn in skip or fn.endswith(".pyc"):
+                    continue
+                fp = Path(root) / fn
+                sub_rel = fp.relative_to(item).as_posix()
+                full_rel = f"{clean_prefix}/{sub_rel}" if clean_prefix else sub_rel
+                if fp.is_symlink():
+                    virtual_files[full_rel] = ("L:", os.readlink(fp).encode("utf-8"))
+                else:
+                    mode = stat.S_IMODE(fp.stat().st_mode)
+                    virtual_files[full_rel] = (f"F:{mode & 0o111}:", fp.read_bytes())
+
+    h = hashlib.sha256()
+    for rel_path in sorted(virtual_files):
+        tag, payload = virtual_files[rel_path]
+        h.update(rel_path.encode("utf-8") + b"\0")
+        h.update(tag.encode("utf-8") + payload)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+_GIT_SHORT_SHA_CACHE: dict[Path, tuple[int, str | None]] = {}
+
+
 def _git_short_sha(repo_dir: Path) -> str | None:
-    if not (repo_dir / ".git").exists():
-        return None
+    head_p = repo_dir / ".git" / "HEAD"
+    try:
+        hst = head_p.stat()
+    except OSError:
+        if not (repo_dir / ".git").exists():
+            return None
+        hst = None
+
+    if hst is not None:
+        raw_head = head_p.read_text(encoding="utf-8", errors="replace").strip()
+        if raw_head.startswith("ref: "):
+            ref_p = repo_dir / ".git" / raw_head[5:].strip()
+            if ref_p.is_file():
+                sha_full = ref_p.read_text(encoding="utf-8", errors="replace").strip()
+                if len(sha_full) >= 7:
+                    return sha_full[:7]
+        elif len(raw_head) >= 7 and all(c in "0123456789abcdefABCDEF" for c in raw_head):
+            return raw_head[:7]
+
+        cached = _GIT_SHORT_SHA_CACHE.get(repo_dir)
+        if cached is not None and cached[0] == hst.st_mtime_ns:
+            return cached[1]
+
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+    val = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+    if hst is not None:
+        _GIT_SHORT_SHA_CACHE[repo_dir] = (hst.st_mtime_ns, val)
+    return val
 
 
 class Store:
@@ -90,9 +166,22 @@ class Store:
     def render_isolated_launcher(self, vspec: McpVariantSpec) -> str:
         assert vspec.command is not None
         env_file = str(self.catalog.personal_env_path)
-        wanted_json = json.dumps(list(vspec.env_keys))
-        remap_json = json.dumps(vspec.env_map, sort_keys=True)
         cmd_tokens = " ".join(shlex.quote(t) for t in (vspec.command, *vspec.args))
+
+        # Group mappings by source key in personal.env -> one or more exported destination env var names
+        src_to_dsts: dict[str, list[str]] = {}
+        for k in vspec.env_keys:
+            src_to_dsts.setdefault(k, []).append(k)
+        for dst_k, src_k in sorted(vspec.env_map.items()):
+            if dst_k not in src_to_dsts.get(src_k, ()):
+                src_to_dsts.setdefault(src_k, []).append(dst_k)
+
+        case_arms: list[str] = []
+        for src_k, dst_list in sorted(src_to_dsts.items()):
+            exports = "; ".join(f'export {dst_k}="$v"' for dst_k in dst_list)
+            case_arms.append(f"      {shlex.quote(src_k)}) {exports} ;;")
+        case_body = "\n".join(case_arms)
+
         return (
             "#!/bin/bash\n"
             f"# Generated by {APP_NAME} — exports ONLY declared env keys from personal.env\n"
@@ -100,28 +189,28 @@ class Store:
             'export PATH="${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"\n'
             f"ENV_FILE={shlex.quote(env_file)}\n"
             'if [ -f "$ENV_FILE" ]; then\n'
-            '  eval "$(/usr/bin/python3 -I -B - "$ENV_FILE" <<\'PY\'\n'
-            "import json, shlex, sys\n"
-            "from pathlib import Path\n"
-            f"wanted = json.loads({wanted_json!r})\n"
-            f"remap = json.loads({remap_json!r})\n"
-            "vals = {}\n"
-            'for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():\n'
-            "    s = raw.strip()\n"
-            '    if not s or s.startswith("#") or "=" not in s:\n'
-            "        continue\n"
-            '    if s.startswith("export "):\n'
-            "        s = s[7:].strip()\n"
-            '    k, v = s.split("=", 1)\n'
-            "    vals[k.strip()] = v.strip().strip('\"').strip(\"'\")\n"
-            "for k in wanted:\n"
-            "    if k in vals:\n"
-            '        print(f"export {k}={shlex.quote(vals[k])}")\n'
-            "for dst_k, src_k in remap.items():\n"
-            "    if src_k in vals:\n"
-            '        print(f"export {dst_k}={shlex.quote(vals[src_k])}")\n'
-            "PY\n"
-            '  )"\n'
+            '  while IFS= read -r raw || [ -n "$raw" ]; do\n'
+            '    s="${raw#"${raw%%[![:space:]]*}"}"\n'
+            '    s="${s%"${s##*[![:space:]]}"}"\n'
+            '    case "$s" in ""|\\#* ) continue ;; esac\n'
+            '    case "$s" in *"="* ) ;; * ) continue ;; esac\n'
+            '    case "$s" in "export "* ) s="${s#export }"; s="${s#"${s%%[![:space:]]*}"}" ;; esac\n'
+            '    k="${s%%=*}"\n'
+            '    k="${k%"${k##*[![:space:]]}"}"\n'
+            '    v="${s#*=}"\n'
+            '    v="${v#"${v%%[![:space:]]*}"}"\n'
+            '    v="${v%"${v##*[![:space:]]}"}"\n'
+            '    if [[ ${#v} -ge 2 ]]; then\n'
+            '      if [[ "${v:0:1}" == \'"\' && "${v:${#v}-1:1}" == \'"\' ]]; then\n'
+            '        v="${v:1:${#v}-2}"\n'
+            '      elif [[ "${v:0:1}" == "\'" && "${v:${#v}-1:1}" == "\'" ]]; then\n'
+            '        v="${v:1:${#v}-2}"\n'
+            "      fi\n"
+            "    fi\n"
+            '    case "$k" in\n'
+            f"{case_body}\n"
+            "    esac\n"
+            '  done < "$ENV_FILE"\n'
             "fi\n"
             f'exec {cmd_tokens} "$@"\n'
         )
@@ -254,8 +343,7 @@ class Store:
                 servers[srv] = {"command": rt["command"], "args": rt["args"]}
         return servers
 
-    def _stage_one_agy_plugin(self, pspec: PluginSpec, dst_dir: Path) -> None:
-        dst_dir.mkdir(parents=True, exist_ok=True)
+    def _agy_plugin_virtual_entries(self, pspec: PluginSpec) -> dict[str, bytes | tuple[int, bytes] | Path]:
         mp_src = self.catalog.marketplaces[pspec.marketplace]
         version = pspec.version
         if not version or version == "local":
@@ -266,34 +354,26 @@ class Store:
             manifest["description"] = pspec.description
         if pspec.author:
             manifest["author"] = pspec.author
-        (dst_dir / "plugin.json").write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        (dst_dir / MANAGED_MARKER).write_text(f"{APP_NAME}\n", encoding="utf-8")
 
+        entries: dict[str, bytes | tuple[int, bytes] | Path] = {
+            "plugin.json": (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            MANAGED_MARKER: f"{APP_NAME}\n".encode("utf-8"),
+        }
         for sk_key in pspec.skills:
             sk_spec = self.catalog.skills[sk_key]
             if "agy" in sk_spec.targets and sk_spec.directory.is_dir():
-                copy_tree_clean(sk_spec.directory, dst_dir / "skills" / sk_spec.name)
-
+                entries[f"skills/{sk_spec.name}"] = sk_spec.directory
         for sub in CONTENT_DIRS:
             sub_src = pspec.directory / sub
             if sub_src.is_dir():
-                copy_tree_clean(sub_src, dst_dir / sub)
-
+                entries[sub] = sub_src
         servers = self._build_plugin_mcp_dict(pspec)
         if servers:
-            (dst_dir / "mcp_config.json").write_text(
-                json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-
+            entries["mcp_config.json"] = (
+                json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
         if pspec.agy_hook_script is not None and pspec.agy_hook_script.is_file():
-            hdir = dst_dir / "hooks"
-            hdir.mkdir(parents=True, exist_ok=True)
-            hdst = hdir / "session-start.sh"
-            hdst.write_bytes(pspec.agy_hook_script.read_bytes())
-            hdst.chmod(0o755)
+            entries["hooks/session-start.sh"] = (0o755, pspec.agy_hook_script.read_bytes())
             hooks_json = {
                 pspec.name: {
                     "SessionStart": [
@@ -301,10 +381,35 @@ class Store:
                     ]
                 }
             }
-            (dst_dir / "hooks.json").write_text(
-                json.dumps(hooks_json, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            entries["hooks.json"] = (
+                json.dumps(hooks_json, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+        return entries
+
+    def _materialize_virtual_entries(
+        self,
+        entries: dict[str, bytes | tuple[int, bytes] | Path],
+        dst_dir: Path,
+    ) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for rel_prefix, item in entries.items():
+            target = dst_dir / rel_prefix.strip("/")
+            if isinstance(item, bytes):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(item)
+            elif isinstance(item, tuple):
+                fmode, fbytes = item
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(fbytes)
+                target.chmod(fmode)
+            elif item.is_dir():
+                copy_tree_clean(item, target)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+
+    def _stage_one_agy_plugin(self, pspec: PluginSpec, dst_dir: Path) -> None:
+        self._materialize_virtual_entries(self._agy_plugin_virtual_entries(pspec), dst_dir)
 
     def _sync_staged_dir(self, staged: Path, dst: Path, *, dry_run: bool, ignore_extra: set[str] | None = None) -> bool:
         if dir_digest(staged, ignore_extra) == dir_digest(dst, ignore_extra):
@@ -334,29 +439,33 @@ class Store:
             if "agy" in base_profile.plugins[pname].targets
         }
 
-        with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-agy-") as tmp:
-            tmp_root = Path(tmp)
-            expected_global: set[str] = set()
-            expected_catalog: set[str] = set()
+        expected_global: set[str] = set()
+        expected_catalog: set[str] = set()
+        tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
 
+        try:
             for pname, providers in sorted(self.catalog.plugins_by_name.items()):
                 chosen_mp = base_profile.plugins[pname].variant or providers[0].marketplace
                 pspec = self.catalog.plugins_by_id[f"{pname}@{chosen_mp}"]
                 if "agy" not in pspec.targets or not pspec.fetched or not pspec.directory.is_dir():
                     continue
-                staged = tmp_root / pname
-                self._stage_one_agy_plugin(pspec, staged)
-
                 if pname in base_whole:
                     expected_global.add(pname)
                     dst = global_plugins_root / pname
-                    if self._sync_staged_dir(staged, dst, dry_run=dry_run, ignore_extra={".in_use"}):
-                        changed.append(dst)
                 else:
                     expected_catalog.add(pname)
                     dst = self.agy_catalog_dir / pname
-                    if self._sync_staged_dir(staged, dst, dry_run=dry_run, ignore_extra={".in_use"}):
-                        changed.append(dst)
+
+                v_entries = self._agy_plugin_virtual_entries(pspec)
+                if _virtual_tree_digest(v_entries, {".in_use"}) == dir_digest(dst, {".in_use"}):
+                    continue
+                changed.append(dst)
+                if not dry_run:
+                    if tmp_ctx is None:
+                        tmp_ctx = tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-agy-")
+                    staged = Path(tmp_ctx.name) / pname
+                    self._materialize_virtual_entries(v_entries, staged)
+                    self._sync_staged_dir(staged, dst, dry_run=False, ignore_extra={".in_use"})
 
             if global_plugins_root.is_dir():
                 for child in sorted(global_plugins_root.iterdir()):
@@ -378,6 +487,9 @@ class Store:
                         changed.append(child)
                         if not dry_run:
                             shutil.rmtree(child)
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
         return changed
 
     def build_codex_plugins(self, *, dry_run: bool = False) -> list[Path]:
@@ -385,15 +497,14 @@ class Store:
             return []
         changed: list[Path] = []
         cache_root = self.catalog.home_dir / ".codex" / "plugins" / "cache"
+        tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
 
-        with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-codex-") as tmp:
-            tmp_root = Path(tmp)
+        try:
             for mp_name, mp_src in sorted(self.catalog.marketplaces.items()):
                 if not mp_src.fetched or not mp_src.root_dir.is_dir():
                     continue
-                mp_stage = tmp_root / mp_name
-                (mp_stage / ".claude-plugin").mkdir(parents=True, exist_ok=True)
                 mp_entries: list[dict[str, str]] = []
+                mp_virtual: dict[str, bytes | tuple[int, bytes] | Path] = {}
 
                 mp_plugins = [
                     p
@@ -401,24 +512,23 @@ class Store:
                     if p.marketplace == mp_name and "codex" in p.targets and p.fetched and p.directory.is_dir()
                 ]
                 for pspec in sorted(mp_plugins, key=lambda x: x.name):
-                    pl_stage = mp_stage / "plugins" / pspec.name
-                    pl_stage.mkdir(parents=True, exist_ok=True)
+                    pl_virtual: dict[str, bytes | tuple[int, bytes] | Path] = {}
                     for meta_dir in (".claude-plugin", ".codex-plugin", "hooks"):
                         src_m = pspec.directory / meta_dir
                         if src_m.is_dir():
-                            copy_tree_clean(src_m, pl_stage / meta_dir)
+                            pl_virtual[meta_dir] = src_m
                     for sk_key in pspec.skills:
                         sk_spec = self.catalog.skills[sk_key]
                         if "codex" in sk_spec.targets and sk_spec.directory.is_dir():
-                            copy_tree_clean(sk_spec.directory, pl_stage / "skills" / sk_spec.name)
+                            pl_virtual[f"skills/{sk_spec.name}"] = sk_spec.directory
                     for sub in CONTENT_DIRS:
                         sub_src = pspec.directory / sub
                         if sub_src.is_dir():
-                            copy_tree_clean(sub_src, pl_stage / sub)
+                            pl_virtual[sub] = sub_src
                     for doc in ("README.md", "LICENSE"):
                         fp = pspec.directory / doc
                         if fp.is_file():
-                            shutil.copy2(fp, pl_stage / doc)
+                            pl_virtual[doc] = fp
 
                     servers: dict[str, Any] = {}
                     for srv in pspec.mcp_servers:
@@ -429,10 +539,12 @@ class Store:
                         rt = self.resolve_mcp_runtime(vspec)
                         servers[srv] = {"url": rt["url"]} if "url" in rt else {"command": rt["command"], "args": rt["args"]}
                     if servers:
-                        (pl_stage / ".mcp.json").write_text(
-                            json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n",
-                            encoding="utf-8",
-                        )
+                        pl_virtual[".mcp.json"] = (
+                            json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n"
+                        ).encode("utf-8")
+
+                    for rel_k, val_k in pl_virtual.items():
+                        mp_virtual[f"plugins/{pspec.name}/{rel_k}"] = val_k
 
                     mp_entries.append(
                         {"name": pspec.name, "source": f"./plugins/{pspec.name}", "description": pspec.description}
@@ -446,26 +558,35 @@ class Store:
                         if cache_parent.is_dir()
                         else []
                     )
-                    if stale or dir_digest(pl_stage) != dir_digest(target_cache):
+                    if stale or _virtual_tree_digest(pl_virtual) != dir_digest(target_cache):
                         changed.append(target_cache)
                         if not dry_run:
+                            if tmp_ctx is None:
+                                tmp_ctx = tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-codex-")
+                            pl_stage = Path(tmp_ctx.name) / f"pl-{mp_name}-{pspec.name}"
+                            self._materialize_virtual_entries(pl_virtual, pl_stage)
                             cache_parent.mkdir(parents=True, exist_ok=True)
                             for s in stale:
                                 shutil.rmtree(s) if s.is_dir() else s.unlink()
                             self._sync_staged_dir(pl_stage, target_cache, dry_run=False)
 
-                (mp_stage / ".claude-plugin" / "marketplace.json").write_text(
+                mp_virtual[".claude-plugin/marketplace.json"] = (
                     json.dumps(
                         {"name": mp_name, "owner": {"name": APP_NAME}, "plugins": mp_entries},
                         indent=2,
                         ensure_ascii=False,
                     )
-                    + "\n",
-                    encoding="utf-8",
-                )
+                    + "\n"
+                ).encode("utf-8")
                 mp_dst = self.codex_mp_dir / mp_name
-                if self._sync_staged_dir(mp_stage, mp_dst, dry_run=dry_run):
+                if _virtual_tree_digest(mp_virtual) != dir_digest(mp_dst):
                     changed.append(mp_dst)
+                    if not dry_run:
+                        if tmp_ctx is None:
+                            tmp_ctx = tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-codex-")
+                        mp_stage = Path(tmp_ctx.name) / f"mp-{mp_name}"
+                        self._materialize_virtual_entries(mp_virtual, mp_stage)
+                        self._sync_staged_dir(mp_stage, mp_dst, dry_run=False)
 
             for ret_mp in sorted(self.catalog.retired_marketplaces):
                 for parent_dir in (cache_root, self.codex_mp_dir):
@@ -474,4 +595,7 @@ class Store:
                         changed.append(stale_mp)
                         if not dry_run:
                             shutil.rmtree(stale_mp) if stale_mp.is_dir() else stale_mp.unlink()
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
         return changed

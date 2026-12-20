@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .catalog import Catalog
+from .catalog import Catalog, read_plugin_meta, resolve_skills_dir
 from .diagram import short_home_path
-from .models import CONFIG_FILENAME, VALID_CLIENTS, ResolvedItem, ResolvedProfile
+from .models import CONFIG_FILENAME, VALID_CLIENTS, MarketplaceSource, ResolvedItem, ResolvedProfile
 from .preview import resolve_item_source
 from .registry_ops import find_toml_section_line
 from .store import Store
@@ -87,8 +87,9 @@ def _node_matches_query_and_filter(
             if n.kind in ("mcp_variant", "rule_variant") and not n.enabled:
                 return False
         elif filter_name == "Available":
-            if n.section is None or n.enabled:
-                return False
+            if n.kind not in ("unpicked_plugin", "unpicked_skill", "unpicked_mcp", "external_plugin"):
+                if n.section is None or n.enabled:
+                    return False
         elif filter_name == "Local":
             if n.local_value is None:
                 return False
@@ -114,6 +115,215 @@ def _node_matches_query_and_filter(
     return q in hay
 
 
+_UNPICKED_MP_CACHE: dict[tuple[Path, tuple[str, ...], float], list[_RawNode]] = {}
+
+
+def _scan_unpicked_marketplace_nodes(mp_src: MarketplaceSource) -> list[_RawNode]:
+    """Scan plugins in `mp_src` that are currently excluded by `pick = [...]` (cached by mtime)."""
+    if not mp_src.fetched or not mp_src.root_dir.is_dir():
+        return []
+    mp_json_path = (mp_src.root_dir / ".claude-plugin" / "marketplace.json").resolve()
+    if not mp_json_path.is_file():
+        return []
+    mtime = mp_json_path.stat().st_mtime
+    cache_key = (mp_json_path, mp_src.pick, mtime)
+    cached = _UNPICKED_MP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        mp_data = json.loads(mp_json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+    entries = mp_data.get("plugins") if isinstance(mp_data, dict) else None
+    if not isinstance(entries, list):
+        return []
+
+    wanted = set(mp_src.pick) if mp_src.pick else None
+    local_unpicked: list[_RawNode] = []
+    external_entries: list[_RawNode] = []
+
+    for entry in sorted(
+        (e for e in entries if isinstance(e, dict) and isinstance(e.get("name"), str)),
+        key=lambda x: x["name"],
+    ):
+        pname = entry["name"]
+        src_rel = entry.get("source")
+        if isinstance(src_rel, str):
+            if wanted is None or pname in wanted:
+                continue
+            pdir = (mp_src.root_dir / src_rel).resolve()
+            if not pdir.is_relative_to(mp_src.root_dir) or not pdir.is_dir():
+                continue
+            meta = read_plugin_meta(pname, pdir)
+            desc = meta["description"] or str(entry.get("description") or "")
+            author = meta["author"]
+            if not author:
+                raw_a = entry.get("author")
+                author = raw_a.get("name", "") if isinstance(raw_a, dict) else str(raw_a or "")
+
+            children: list[_RawNode] = []
+            sdir = resolve_skills_dir(pdir, meta["raw"])
+            sk_names: list[str] = []
+            if sdir is not None and sdir.is_relative_to(pdir):
+                for sk_md in sorted(sdir.glob("*/SKILL.md")):
+                    sk_folder = sk_md.parent.resolve()
+                    if not sk_folder.is_relative_to(pdir):
+                        continue
+                    sk_names.append(sk_folder.name)
+                    children.append(
+                        _RawNode(
+                            TreeNode(
+                                node_id=f"unpicked_skill:{pname}@{mp_src.name}:{sk_folder.name}",
+                                parent_id=f"unpicked_plugin:{pname}@{mp_src.name}",
+                                depth=3,
+                                kind="unpicked_skill",
+                                title=sk_folder.name,
+                                is_native=False,
+                                origin_registry=mp_src.origin_registry,
+                                key=f"{pname}:{sk_folder.name}",
+                                variant=mp_src.name,
+                                source_label="not in pick",
+                                preview_title=f"Skill `{sk_folder.name}` (in unpicked plugin `{pname}@{mp_src.name}`)",
+                                preview_body=sk_md.read_text(encoding="utf-8"),
+                            ),
+                            [],
+                        )
+                    )
+
+            mcp_names: list[str] = []
+            mcp_fp = pdir / ".mcp.json"
+            if mcp_fp.is_file():
+                try:
+                    mdata = json.loads(mcp_fp.read_text(encoding="utf-8"))
+                    srvs = mdata.get("mcpServers", mdata) if isinstance(mdata, dict) else {}
+                    if isinstance(srvs, dict):
+                        for srv_nm, srv_cfg in sorted(srvs.items()):
+                            mcp_names.append(srv_nm)
+                            children.append(
+                                _RawNode(
+                                    TreeNode(
+                                        node_id=f"unpicked_mcp:{pname}@{mp_src.name}:{srv_nm}",
+                                        parent_id=f"unpicked_plugin:{pname}@{mp_src.name}",
+                                        depth=3,
+                                        kind="unpicked_mcp",
+                                        title=f"mcp: {srv_nm}",
+                                        is_native=False,
+                                        origin_registry=mp_src.origin_registry,
+                                        key=srv_nm,
+                                        variant=mp_src.name,
+                                        source_label="not in pick",
+                                        preview_title=f"Bundled MCP `{srv_nm}` (in unpicked `{pname}@{mp_src.name}`)",
+                                        preview_body=json.dumps({srv_nm: srv_cfg}, indent=2, ensure_ascii=False),
+                                    ),
+                                    [],
+                                )
+                            )
+                except json.JSONDecodeError:
+                    pass
+
+            bits: list[str] = []
+            if sk_names:
+                bits.append(f"{len(sk_names)} sk")
+            if mcp_names:
+                bits.append(f"{len(mcp_names)} mcp")
+            bits.append("not in pick")
+            prev_lines = [
+                f"Plugin      : {pname}@{mp_src.name} (excluded by `pick`)",
+                f"Registry    : {mp_src.origin_registry}",
+                f"Version     : {meta['version']}",
+            ]
+            if author:
+                prev_lines.append(f"Author      : {author}")
+            if desc:
+                prev_lines.append(f"Description : {desc}")
+            prev_lines.extend(
+                [
+                    f"Skills      : {', '.join(sk_names) if sk_names else '(none)'}",
+                    f"Bundled MCP : {', '.join(mcp_names) if mcp_names else '(none)'}",
+                    "",
+                    f"Status: Hidden by `pick = [...]` on `{mp_src.name}` in {mp_src.origin_registry}/catalog.toml.",
+                    "To add to your catalog: switch to Registry Studio [g] and press [i] on this plugin,",
+                    f"or run:  hb registry pick {mp_src.name} +{pname}",
+                ]
+            )
+            local_unpicked.append(
+                _RawNode(
+                    TreeNode(
+                        node_id=f"unpicked_plugin:{pname}@{mp_src.name}",
+                        parent_id=f"mp:{mp_src.name}",
+                        depth=2,
+                        kind="unpicked_plugin",
+                        title=pname,
+                        subtitle=f"({', '.join(bits)})",
+                        has_children=bool(children),
+                        is_native=False,
+                        origin_registry=mp_src.origin_registry,
+                        key=pname,
+                        variant=mp_src.name,
+                        source_label="not in pick",
+                        preview_title=f"Unpicked Plugin `{pname}@{mp_src.name}`",
+                        preview_body="\n".join(prev_lines),
+                    ),
+                    children,
+                )
+            )
+        elif isinstance(src_rel, dict):
+            ext_url = str(src_rel.get("url") or "")
+            ext_sub = str(src_rel.get("path") or "")
+            ext_ref = str(src_rel.get("ref") or "")
+            raw_a = entry.get("author")
+            author_s = raw_a.get("name", "") if isinstance(raw_a, dict) else str(raw_a or "")
+            ext_lines = [
+                f"External Entry : {pname} (listed in `{mp_src.name}` directory)",
+                f"Category       : {entry.get('category') or '(unspecified)'}",
+            ]
+            if author_s:
+                ext_lines.append(f"Author         : {author_s}")
+            if entry.get("homepage"):
+                ext_lines.append(f"Homepage       : {entry['homepage']}")
+            if ext_url:
+                ext_lines.append(f"Git Repository : {ext_url}")
+            if ext_sub:
+                ext_lines.append(f"Subdirectory   : {ext_sub}")
+            if ext_ref:
+                ext_lines.append(f"Git Ref        : {ext_ref}")
+            if entry.get("description"):
+                ext_lines.extend(["", str(entry["description"])])
+            ext_lines.extend(
+                [
+                    "",
+                    "Note: This plugin lives in an external third-party Git repository (not bundled inside this marketplace clone).",
+                    "Add its Git repository under [sources.marketplaces] in catalog.toml if you want harnbay to manage it.",
+                ]
+            )
+            external_entries.append(
+                _RawNode(
+                    TreeNode(
+                        node_id=f"external_plugin:{pname}@{mp_src.name}",
+                        parent_id=f"mp:{mp_src.name}",
+                        depth=2,
+                        kind="external_plugin",
+                        title=pname,
+                        subtitle="(external git)",
+                        has_children=False,
+                        is_native=False,
+                        origin_registry=mp_src.origin_registry,
+                        key=pname,
+                        variant=mp_src.name,
+                        source_label="external",
+                        preview_title=f"External Directory Entry `{pname}`",
+                        preview_body="\n".join(ext_lines),
+                    ),
+                    [],
+                )
+            )
+
+    result = [*local_unpicked, *external_entries]
+    _UNPICKED_MP_CACHE[cache_key] = result
+    return result
+
+
 def build_hierarchy_tree(
     catalog: Catalog,
     store: Store,
@@ -127,6 +337,7 @@ def build_hierarchy_tree(
     registry_filter: str | None = None,
     filter_name: str = "All",
     search_query: str = "",
+    show_unpicked: bool = False,
 ) -> tuple[list[TreeNode], set[str]]:
     """Build flattened visible tree rows for either Project TUI or Registry Studio."""
     reg_cats = _reg_catalog_map(catalog)
@@ -201,7 +412,7 @@ def build_hierarchy_tree(
                     parent_id=f"plugin:{pspec.full_id}",
                     depth=3,
                     kind="plugin_skill",
-                    title=f"skill: {sk_spec.name}",
+                    title=sk_spec.name,
                     subtitle=sk_drv_sub,
                     is_native=False,
                     origin_registry=pspec.origin_registry,
@@ -291,7 +502,23 @@ def build_hierarchy_tree(
             )
             p_nodes.append(_RawNode(p_node, pl_children))
 
-        pick_note = f"pick={len(mp_src.pick)}" if mp_src.pick else f"{len(p_nodes)} plugins"
+        picked_titles = [n.node.title for n in p_nodes]
+        picked_count = len(p_nodes)
+        extra_unpicked = _scan_unpicked_marketplace_nodes(mp_src) if show_unpicked else []
+        if extra_unpicked:
+            p_nodes.extend(extra_unpicked)
+
+        if mp_src.pick:
+            if mp_src.total_local_plugins and mp_src.total_local_plugins > picked_count:
+                pick_note = f"{picked_count}/{mp_src.total_local_plugins} picked"
+            else:
+                pick_note = f"pick={len(mp_src.pick)}"
+            if extra_unpicked:
+                pick_note += " · all shown"
+        else:
+            pick_note = f"{picked_count} plugins"
+            if extra_unpicked:
+                pick_note += f" +{len(extra_unpicked)} ext"
         if not mp_src.fetched:
             pick_note += ", lazy"
         mp_preview = [
@@ -299,13 +526,27 @@ def build_hierarchy_tree(
             f"Registry    : {mp_src.origin_registry}",
             f"Source kind : {mp_src.kind} ({mp_src.location})",
             f"Fetched     : {'yes' if mp_src.fetched else 'no (clones on demand)'}",
-            f"Pick filter : {', '.join(mp_src.pick) if mp_src.pick else '(all plugins)'}",
+            f"Pick filter : {', '.join(mp_src.pick) if mp_src.pick else '(all local plugins)'}",
             f"Tags        : {' '.join('#' + t for t in mp_src.tags) if mp_src.tags else '(none)'}",
-            f"Plugins     : {', '.join(n.node.title for n in p_nodes) or '(none)'}",
-            "",
-            "Note: Plugin & skill files belong to their marketplace repository (read-only in harnbay).",
-            "Press [o] in Registry Studio to edit the [sources.marketplaces] declaration in catalog.toml.",
+            f"Active list : {', '.join(picked_titles) or '(none)'}",
         ]
+        if mp_src.unpicked_plugins:
+            shown_unpicked = list(mp_src.unpicked_plugins[:20])
+            more_note = (
+                f" (+{len(mp_src.unpicked_plugins) - 20} more)"
+                if len(mp_src.unpicked_plugins) > 20
+                else ""
+            )
+            mp_preview.append(
+                f"Not picked  : {', '.join(shown_unpicked)}{more_note} ({len(mp_src.unpicked_plugins)} hidden by pick)"
+            )
+        mp_preview.extend(
+            [
+                "",
+                "Note: Plugin & skill files belong to their marketplace repository (read-only in harnbay).",
+                "Press [a] in TUI to show/hide unpicked plugins, or [i] in Registry Studio to edit `pick = [...]`.",
+            ]
+        )
         mp_node = TreeNode(
             node_id=f"mp:{mp_name}",
             parent_id="root:plugins",
@@ -317,6 +558,7 @@ def build_hierarchy_tree(
             is_native=False,
             origin_registry=mp_src.origin_registry,
             overridden_registries=mp_src.overridden_registries,
+            key=mp_name,
             tags=mp_src.tags,
             edit_path=mp_cat if mode == "studio" else None,
             edit_line=mp_line if mode == "studio" else None,
@@ -325,13 +567,25 @@ def build_hierarchy_tree(
         )
         mp_children.append(_RawNode(mp_node, p_nodes))
 
-    total_pl = sum(len(mp_n.children) for mp_n in mp_children)
+    total_pl = sum(
+        sum(1 for ch in mp_n.children if ch.node.kind == "plugin")
+        for mp_n in mp_children
+    )
+    extra_pl = sum(
+        sum(1 for ch in mp_n.children if ch.node.kind != "plugin")
+        for mp_n in mp_children
+    )
     on_pl = (
         sum(1 for it in profile.plugins.values() if it.enabled)
         if profile
         else total_pl
     )
-    pl_root_sub = f"({on_pl}/{total_pl})" if mode == "project" else f"({total_pl} plugins in {len(mp_children)} marketplaces)"
+    extra_note = f" +{extra_pl} unpicked" if extra_pl else ""
+    pl_root_sub = (
+        f"({on_pl}/{total_pl}{extra_note})"
+        if mode == "project"
+        else f"({total_pl} plugins{extra_note} in {len(mp_children)} marketplaces)"
+    )
     roots.append(
         _RawNode(
             TreeNode(

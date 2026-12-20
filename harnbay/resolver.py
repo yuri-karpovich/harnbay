@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -19,6 +20,7 @@ from .models import (
 )
 
 VARIANT_VAL_RE = re.compile(r"^@([a-zA-Z0-9_][a-zA-Z0-9_:.+-]*)$")
+_PARSED_LAYER_CACHE: dict[tuple[Path, bool], tuple[int, int, dict[str, Any]]] = {}
 
 
 def _parse_layer_text(raw_text: str, path: Path, *, is_root: bool) -> dict[str, Any]:
@@ -87,17 +89,27 @@ def discover_layer_chain(
     layers: list[tuple[Path, dict[str, Any]]] = []
     for idx, d in enumerate(dirs):
         fp = d / CONFIG_FILENAME
+        is_root = idx == 0
         if fp in normalized_overrides:
             ov = normalized_overrides[fp]
             if ov is not None and ov.strip():
-                parsed = _parse_layer_text(ov, fp, is_root=(idx == 0))
+                parsed = _parse_layer_text(ov, fp, is_root=is_root)
                 layers.append((fp, parsed))
             continue
-        if fp.is_file():
-            if fp.is_symlink() and not fp.resolve().is_file():
+        try:
+            st = os.stat(fp)
+        except OSError:
+            if fp.is_symlink():
                 raise ConfigError(f"Broken {CONFIG_FILENAME} symlink: {fp}")
-            parsed = _parse_layer_text(fp.read_text(encoding="utf-8"), fp, is_root=(idx == 0))
-            layers.append((fp, parsed))
+            continue
+        cache_k = (fp, is_root)
+        cached = _PARSED_LAYER_CACHE.get(cache_k)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            layers.append((fp, cached[2]))
+            continue
+        parsed = _parse_layer_text(fp.read_text(encoding="utf-8"), fp, is_root=is_root)
+        _PARSED_LAYER_CACHE[cache_k] = (st.st_mtime_ns, st.st_size, parsed)
+        layers.append((fp, parsed))
     return layers
 
 
@@ -179,6 +191,54 @@ def resolve_profile(
     raw_layers = discover_layer_chain(home, target, layer_overrides=layer_overrides)
     layers = _effective_layers(raw_layers, home)
     layer_files = tuple(fp for fp, _ in layers)
+
+    cascade_cache: dict[Any, Any] = getattr(catalog, "_cascade_cache", None)  # type: ignore[assignment]
+    if cascade_cache is None:
+        cascade_cache = {}
+        setattr(catalog, "_cascade_cache", cascade_cache)
+
+    layer_sig: list[tuple[Path, Any]] = []
+    can_cache = True
+    for fp, _ in layers:
+        if layer_overrides and fp in layer_overrides:
+            layer_sig.append((fp, ("ov", layer_overrides[fp])))
+        else:
+            ck = _PARSED_LAYER_CACHE.get((fp, fp == (home / CONFIG_FILENAME)))
+            if ck is not None:
+                layer_sig.append((fp, ("disk", ck[0], ck[1])))
+            else:
+                can_cache = False
+    cache_key = (tuple(layer_sig), target == home, _skip_base_compare) if can_cache else None
+    cached_bundle = cascade_cache.get(cache_key) if cache_key is not None else None
+    if cached_bundle is not None:
+        (
+            resolved_plugins,
+            resolved_mcp,
+            resolved_skills,
+            resolved_rules,
+            whole_fs,
+            decomp_fs,
+            auto_fs,
+            missing_tup,
+            warn_tup,
+            active_by_tag,
+        ) = cached_bundle
+        if enforce_policy:
+            _enforce_tag_policy(catalog.policy, active_by_tag, target, home)
+        return ResolvedProfile(
+            target_dir=target,
+            home_dir=home,
+            layer_files=layer_files,
+            plugins=resolved_plugins,
+            mcp=resolved_mcp,
+            skills=resolved_skills,
+            rules=resolved_rules,
+            whole_plugins=whole_fs,
+            decomposed_plugins=decomp_fs,
+            auto_rules=auto_fs,
+            missing_deps=missing_tup,
+            warnings=warn_tup,
+        )
 
     # 1. Resolve plugins across layers
     plugin_state: dict[str, dict[str, Any]] = {
@@ -522,57 +582,6 @@ def resolve_profile(
                 f"Tag #{tg} has {cnt} active items in this scope (policy warn_over threshold: {limit})."
             )
 
-    if enforce_policy:
-        present_excl = [tg for tg in policy.exclusive_tags if tg in active_by_tag]
-        if len(present_excl) >= 2:
-            t_a, t_b = present_excl[0], present_excl[1]
-            items_a = ", ".join(active_by_tag[t_a][:4])
-            items_b = ", ".join(active_by_tag[t_b][:4])
-            raise PolicyConflictError(
-                f"Policy conflict in {target}: mutually exclusive tags #{t_a} ({items_a}) "
-                f"and #{t_b} ({items_b}) cannot be active together.",
-                violations=[
-                    {
-                        "rule": "exclusive_tags",
-                        "tags": [t_a, t_b],
-                        "items": {t_a: active_by_tag[t_a], t_b: active_by_tag[t_b]},
-                    }
-                ],
-            )
-
-        for t1, t2 in policy.conflicts:
-            if t1 in active_by_tag and t2 in active_by_tag:
-                items_1 = ", ".join(active_by_tag[t1][:4])
-                items_2 = ", ".join(active_by_tag[t2][:4])
-                raise PolicyConflictError(
-                    f"Policy conflict in {target}: conflicting tags #{t1} ({items_1}) "
-                    f"and #{t2} ({items_2}) cannot be active together.",
-                    violations=[
-                        {
-                            "rule": "conflicts",
-                            "tags": [t1, t2],
-                            "items": {t1: active_by_tag[t1], t2: active_by_tag[t2]},
-                        }
-                    ],
-                )
-
-        for tg, patterns in sorted(policy.tag_paths.items()):
-            if tg in active_by_tag and not path_matches_tag_policy(target, patterns, home):
-                offending = ", ".join(active_by_tag[tg][:4])
-                pats_s = ", ".join(patterns)
-                raise PolicyConflictError(
-                    f"Policy conflict in {target}: tag #{tg} ({offending}) is not permitted in this directory "
-                    f"(tag_paths: {pats_s}).",
-                    violations=[
-                        {
-                            "rule": "tag_paths",
-                            "tag": tg,
-                            "items": active_by_tag[tg],
-                            "patterns": list(patterns),
-                        }
-                    ],
-                )
-
     # 7. Dependency evaluation [deps]
     missing_deps: list[MissingDep] = []
     group_maps = {
@@ -609,6 +618,28 @@ def resolve_profile(
                     MissingDep(required_by=subj, target=ref, hard=is_hard, variant_choices=choices)
                 )
 
+    whole_fs = frozenset(whole_plugins)
+    decomp_fs = frozenset(decomposed_plugins)
+    auto_fs = frozenset(auto_rules)
+    missing_tup = tuple(missing_deps)
+    warn_tup = tuple(warnings)
+    if cache_key is not None:
+        cascade_cache[cache_key] = (
+            resolved_plugins,
+            resolved_mcp,
+            resolved_skills,
+            resolved_rules,
+            whole_fs,
+            decomp_fs,
+            auto_fs,
+            missing_tup,
+            warn_tup,
+            active_by_tag,
+        )
+
+    if enforce_policy:
+        _enforce_tag_policy(policy, active_by_tag, target, home)
+
     return ResolvedProfile(
         target_dir=target,
         home_dir=home,
@@ -617,9 +648,66 @@ def resolve_profile(
         mcp=resolved_mcp,
         skills=resolved_skills,
         rules=resolved_rules,
-        whole_plugins=frozenset(whole_plugins),
-        decomposed_plugins=frozenset(decomposed_plugins),
-        auto_rules=frozenset(auto_rules),
-        missing_deps=tuple(missing_deps),
-        warnings=tuple(warnings),
+        whole_plugins=whole_fs,
+        decomposed_plugins=decomp_fs,
+        auto_rules=auto_fs,
+        missing_deps=missing_tup,
+        warnings=warn_tup,
     )
+
+
+def _enforce_tag_policy(
+    policy: Any,
+    active_by_tag: dict[str, list[str]],
+    target: Path,
+    home: Path,
+) -> None:
+    present_excl = [tg for tg in policy.exclusive_tags if tg in active_by_tag]
+    if len(present_excl) >= 2:
+        t_a, t_b = present_excl[0], present_excl[1]
+        items_a = ", ".join(active_by_tag[t_a][:4])
+        items_b = ", ".join(active_by_tag[t_b][:4])
+        raise PolicyConflictError(
+            f"Policy conflict in {target}: mutually exclusive tags #{t_a} ({items_a}) "
+            f"and #{t_b} ({items_b}) cannot be active together.",
+            violations=[
+                {
+                    "rule": "exclusive_tags",
+                    "tags": [t_a, t_b],
+                    "items": {t_a: active_by_tag[t_a], t_b: active_by_tag[t_b]},
+                }
+            ],
+        )
+
+    for t1, t2 in policy.conflicts:
+        if t1 in active_by_tag and t2 in active_by_tag:
+            items_1 = ", ".join(active_by_tag[t1][:4])
+            items_2 = ", ".join(active_by_tag[t2][:4])
+            raise PolicyConflictError(
+                f"Policy conflict in {target}: conflicting tags #{t1} ({items_1}) "
+                f"and #{t2} ({items_2}) cannot be active together.",
+                violations=[
+                    {
+                        "rule": "conflicts",
+                        "tags": [t1, t2],
+                        "items": {t1: active_by_tag[t1], t2: active_by_tag[t2]},
+                    }
+                ],
+            )
+
+    for tg, patterns in sorted(policy.tag_paths.items()):
+        if tg in active_by_tag and not path_matches_tag_policy(target, patterns, home):
+            offending = ", ".join(active_by_tag[tg][:4])
+            pats_s = ", ".join(patterns)
+            raise PolicyConflictError(
+                f"Policy conflict in {target}: tag #{tg} ({offending}) is not permitted in this directory "
+                f"(tag_paths: {pats_s}).",
+                violations=[
+                    {
+                        "rule": "tag_paths",
+                        "tag": tg,
+                        "items": active_by_tag[tg],
+                        "patterns": list(patterns),
+                    }
+                ],
+            )

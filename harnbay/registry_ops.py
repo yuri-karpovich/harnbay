@@ -52,22 +52,35 @@ def split_toml_sections(text: str) -> list[tuple[str | None, str | None, list[st
     return sections
 
 
+_TOML_LINE_MAP_CACHE: dict[Path, tuple[int, int, dict[str, int]]] = {}
+
+
 def find_toml_section_line(catalog_path: Path, candidates: tuple[str, ...]) -> int:
-    if not catalog_path.is_file():
+    try:
+        st = catalog_path.stat()
+    except OSError:
         return 1
-    want = {_normalize_header_name(c) for c in candidates}
+    cached = _TOML_LINE_MAP_CACHE.get(catalog_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        hdr_lines = cached[2]
+    else:
+        hdr_lines = {}
+        for lineno, ln in enumerate(catalog_path.read_text(encoding="utf-8").splitlines(), start=1):
+            m = SECTION_HDR_RE.match(ln)
+            if m:
+                norm = _normalize_header_name(m.group(1))
+                hdr_lines.setdefault(norm, lineno)
+        _TOML_LINE_MAP_CACHE[catalog_path] = (st.st_mtime_ns, st.st_size, hdr_lines)
+
+    want = [_normalize_header_name(c) for c in candidates]
+    for w in want:
+        if w in hdr_lines:
+            return hdr_lines[w]
     prefixes = tuple(w + "." for w in want)
-    fallback_line = 1
-    for lineno, ln in enumerate(catalog_path.read_text(encoding="utf-8").splitlines(), start=1):
-        m = SECTION_HDR_RE.match(ln)
-        if not m:
-            continue
-        norm = _normalize_header_name(m.group(1))
-        if norm in want:
+    for norm, lineno in hdr_lines.items():
+        if norm.startswith(prefixes):
             return lineno
-        if fallback_line == 1 and norm.startswith(prefixes):
-            fallback_line = lineno
-    return fallback_line
+    return 1
 
 
 def extract_and_remove_toml_sections(
@@ -639,3 +652,89 @@ def delete_native_item_from_registry(
         "removed_files": [],
         "project_patches": project_patches,
     }
+
+
+def _render_toml_inline_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_render_toml_inline_value(x) for x in val) + "]"
+    if isinstance(val, dict):
+        inner = ", ".join(f"{format_toml_key(str(k))} = {_render_toml_inline_value(v)}" for k, v in val.items())
+        return "{ " + inner + " }"
+    raise ConfigError(f"Unsupported TOML inline value: {val!r}")
+
+
+def update_marketplace_pick_in_registry(
+    catalog: Catalog,
+    *,
+    mp_name: str,
+    pick_specs: list[str],
+    reg_name: str | None = None,
+    toml_dirs: list[Path] | None = None,
+) -> tuple[RegistrySpec, tuple[str, ...]]:
+    """Update or clear `pick = [...]` on `[sources.marketplaces.<mp_name>]`."""
+    mp_src = catalog.marketplaces.get(mp_name)
+    if mp_src is None:
+        raise ConfigError(f"Unknown marketplace {mp_name!r}.")
+    reg = catalog.default_write_registry(reg_name or mp_src.origin_registry)
+    cur_txt = reg.catalog_path.read_text(encoding="utf-8") if reg.catalog_path.is_file() else ""
+    raw_doc = tomllib.loads(cur_txt) if cur_txt.strip() else {}
+    mp_tbl = raw_doc.get("sources", {}).get("marketplaces", {}) if isinstance(raw_doc.get("sources"), dict) else {}
+    if not isinstance(mp_tbl, dict) or mp_name not in mp_tbl or not isinstance(mp_tbl[mp_name], dict):
+        raise ConfigError(f"Marketplace {mp_name!r} is not declared in {reg.catalog_path}.")
+
+    mp_cfg: dict[str, Any] = dict(mp_tbl[mp_name])
+    current_active = (
+        list(mp_src.pick)
+        if mp_src.pick
+        else sorted(p.name for p in catalog.plugins_by_id.values() if p.marketplace == mp_name)
+    )
+    tokens = [t.strip() for t in pick_specs if t.strip()]
+
+    if not tokens or (len(tokens) == 1 and tokens[0].lower() in ("all", "*")):
+        mp_cfg.pop("pick", None)
+        final_pick: tuple[str, ...] = ()
+    elif all(t.startswith(("+", "-", "~")) for t in tokens):
+        working = list(current_active)
+        for tok in tokens:
+            op, pname = tok[0], validate_name(tok[1:].strip(), "plugin")
+            if op == "+":
+                if pname not in working:
+                    working.append(pname)
+            else:
+                if toml_dirs:
+                    refs = find_project_toml_references(toml_dirs, "plugins", pname)
+                    if refs:
+                        raise OwnershipConflictError(
+                            f"Cannot remove {pname!r} from pick while referenced in {refs[0]}; disable it there first."
+                        )
+                working = [x for x in working if x != pname]
+        if not working:
+            raise ConfigError("Marketplace `pick` cannot be empty; use 'all' to expose all local plugins.")
+        mp_cfg["pick"] = working
+        final_pick = tuple(working)
+    else:
+        explicit = list(dict.fromkeys(validate_name(t, "plugin") for t in tokens))
+        if toml_dirs:
+            removed = set(current_active) - set(explicit)
+            for r_pl in sorted(removed):
+                refs = find_project_toml_references(toml_dirs, "plugins", r_pl)
+                if refs:
+                    raise OwnershipConflictError(
+                        f"Cannot remove {r_pl!r} from pick while referenced in {refs[0]}; disable it there first."
+                    )
+        mp_cfg["pick"] = explicit
+        final_pick = tuple(explicit)
+
+    rendered_inline = _render_toml_inline_value(mp_cfg)
+    new_txt, found = _upsert_key_in_section(cur_txt, "sources.marketplaces", mp_name, rendered_inline)
+    if not found:
+        raise ConfigError(f"[sources.marketplaces] section not found in {reg.catalog_path}.")
+    load_catalog(catalog.catalog_path, home_dir=catalog.home_dir, file_overrides={reg.catalog_path.resolve(): new_txt})
+    reg.catalog_path.write_text(new_txt, encoding="utf-8")
+    return reg, final_pick
