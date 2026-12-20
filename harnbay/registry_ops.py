@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .catalog import Catalog, load_catalog, validate_name, validate_tag
-from .models import CONFIG_FILENAME, VALID_SECTIONS, ConfigError, OwnershipConflictError, RegistrySpec
+from .models import CONFIG_FILENAME, VALID_CLIENTS, VALID_SECTIONS, ConfigError, OwnershipConflictError, RegistrySpec
 from .toml_edit import SECTION_HDR_RE, format_toml_key, patch_harnbay_toml_text
 
 
@@ -300,6 +300,85 @@ def set_item_tags_in_registry(
     load_catalog(catalog.catalog_path, home_dir=catalog.home_dir, file_overrides={reg.catalog_path.resolve(): new_cat})
     reg.catalog_path.write_text(new_cat, encoding="utf-8")
     return reg
+
+
+def set_item_targets_in_registry(
+    catalog: Catalog,
+    *,
+    reg_name: str | None = None,
+    section: str,
+    key: str,
+    targets: list[str],
+) -> tuple[RegistrySpec, tuple[str, ...]]:
+    if section not in ("skills", "plugins"):
+        raise ConfigError(f"Driver targets can only be restricted on skills or plugins (got {section}.{key}).")
+
+    norm_in = [t.strip().lower() for t in targets if t.strip()]
+    if not norm_in or norm_in == ["all"]:
+        clean_targets: tuple[str, ...] = VALID_CLIENTS
+        clear_override = True
+    else:
+        bad = [c for c in norm_in if c not in VALID_CLIENTS]
+        if bad:
+            raise ConfigError(f"Unknown client driver(s) {bad!r}; valid drivers: {', '.join(VALID_CLIENTS)} (or 'all').")
+        clean_targets = tuple(dict.fromkeys(norm_in))
+        clear_override = set(clean_targets) == set(VALID_CLIENTS)
+
+    chosen_reg_name = reg_name
+    if chosen_reg_name is None:
+        if section == "skills" and key in catalog.skills:
+            cand_r = catalog.skills[key].origin_registry
+            if any(r.name == cand_r for r in catalog.registries):
+                chosen_reg_name = cand_r
+        elif section == "plugins" and key in catalog.plugins_by_name:
+            cand_r = catalog.plugins_by_name[key][0].origin_registry
+            if any(r.name == cand_r for r in catalog.registries):
+                chosen_reg_name = cand_r
+
+    reg = catalog.default_write_registry(chosen_reg_name)
+    cur_cat = reg.catalog_path.read_text(encoding="utf-8") if reg.catalog_path.is_file() else ""
+    parsed_cur = tomllib.loads(cur_cat) if cur_cat.strip() else {}
+    map_field = "skill_targets" if section == "skills" else "plugin_targets"
+    subtable_name = f"compat.{map_field}"
+
+    rhs_val = "[" + ", ".join(json.dumps(c, ensure_ascii=False) for c in clean_targets) + "]"
+    sections = split_toml_sections(cur_cat)
+    has_subtable = any(n == subtable_name for n, _, _ in sections)
+    has_inline_in_compat = (
+        not has_subtable
+        and isinstance(parsed_cur.get("compat"), dict)
+        and map_field in parsed_cur["compat"]
+        and any(n == "compat" and any(ln.lstrip().startswith(map_field) for ln in b) for n, _, b in sections)
+    )
+
+    if has_inline_in_compat:
+        cur_map = dict(parsed_cur["compat"].get(map_field, {}))
+        if clear_override:
+            cur_map.pop(key, None)
+        else:
+            cur_map[key] = list(clean_targets)
+        if cur_map:
+            inline_pairs = ", ".join(
+                f"{format_toml_key(mk)} = [" + ", ".join(json.dumps(x, ensure_ascii=False) for x in mv) + "]"
+                for mk, mv in cur_map.items()
+            )
+            inline_rhs: str | None = f"{{ {inline_pairs} }}"
+        else:
+            inline_rhs = None
+        new_cat, _ = _upsert_key_in_section(cur_cat, "compat", map_field, inline_rhs)
+    else:
+        cand_cat, found = _upsert_key_in_section(cur_cat, subtable_name, key, None if clear_override else rhs_val)
+        if found:
+            new_cat = cand_cat
+        elif clear_override:
+            new_cat = cur_cat
+        else:
+            blk = f"[{subtable_name}]\n{format_toml_key(key)} = {rhs_val}\n"
+            new_cat = (cur_cat.rstrip() + "\n\n" + blk) if cur_cat.strip() else blk
+
+    load_catalog(catalog.catalog_path, home_dir=catalog.home_dir, file_overrides={reg.catalog_path.resolve(): new_cat})
+    reg.catalog_path.write_text(new_cat, encoding="utf-8")
+    return reg, clean_targets
 
 
 def _match_item_headers(section: str, key: str, variant: str | None) -> Callable[[str], bool]:

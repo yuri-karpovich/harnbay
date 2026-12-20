@@ -76,6 +76,7 @@ def resolve_item_source(
         meta_lines = []
         if multi_reg or sk.origin_registry != "default":
             meta_lines.append(f"[Registry: {sk.origin_registry}]")
+        meta_lines.append(f"[Drivers: {', '.join(sk.targets)}]")
         if sk.tags:
             meta_lines.append(f"[Tags: {' '.join('#' + t for t in sk.tags)}]")
         if siblings:
@@ -100,6 +101,7 @@ def resolve_item_source(
         summary = [
             f"Plugin     : {pspec.full_id} (v{pspec.version})",
             f"Registry   : {pspec.origin_registry}",
+            f"Drivers    : {', '.join(pspec.targets)}",
             f"Directory  : {short_home_path(pspec.directory, home)}"
             + ("" if pspec.fetched else " (not fetched yet — clones on demand)"),
             f"Tags       : {' '.join('#' + t for t in pspec.tags) if pspec.tags else '(none)'}",

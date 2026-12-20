@@ -77,6 +77,7 @@ class Store:
         self.root = catalog.store_dir
         self.launchers_dir = self.root / "launchers"
         self.agy_catalog_dir = self.root / "agy-plugins"
+        self.agy_skills_dir = self.root / "agy-skills"
         self.codex_mp_dir = self.root / "codex-marketplaces"
         self.hooks_dir = self.root / "hooks"
         self.rule_refs_dir = self.root / "rule-references"
@@ -182,6 +183,35 @@ class Store:
                         self.hooks_dir.mkdir(parents=True, exist_ok=True)
                         hp.write_bytes(raw)
                         hp.chmod(0o755)
+        changed.extend(self.build_agy_only_skills(dry_run=dry_run))
+        return changed
+
+    def build_agy_only_skills(self, *, dry_run: bool = False) -> list[Path]:
+        """Stage skills targeting `agy` without `codex` into `~/.harnbay/store/agy-skills/` for `.agents/skills.json`."""
+        if "agy" not in self.catalog.clients:
+            return []
+        changed: list[Path] = []
+        expected_names: dict[str, Path] = {}
+        for sk_spec in sorted(self.catalog.skills.values(), key=lambda s: s.key):
+            if not sk_spec.fetched or not sk_spec.directory.is_dir():
+                continue
+            if "agy" in sk_spec.targets and "codex" not in sk_spec.targets:
+                if sk_spec.name not in expected_names:
+                    expected_names[sk_spec.name] = sk_spec.directory
+
+        for sk_name, src_dir in sorted(expected_names.items()):
+            dst = self.agy_skills_dir / sk_name
+            if self._sync_staged_dir(src_dir, dst, dry_run=dry_run):
+                changed.append(dst)
+
+        if self.agy_skills_dir.is_dir():
+            for child in sorted(self.agy_skills_dir.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.name not in expected_names:
+                    changed.append(child)
+                    if not dry_run:
+                        shutil.rmtree(child) if child.is_dir() else child.unlink()
         return changed
 
     def build_rule_references(self, *, dry_run: bool = False) -> list[Path]:
@@ -243,7 +273,7 @@ class Store:
 
         for sk_key in pspec.skills:
             sk_spec = self.catalog.skills[sk_key]
-            if sk_spec.directory.is_dir():
+            if "agy" in sk_spec.targets and sk_spec.directory.is_dir():
                 copy_tree_clean(sk_spec.directory, dst_dir / "skills" / sk_spec.name)
 
         for sub in CONTENT_DIRS:
@@ -379,7 +409,7 @@ class Store:
                             copy_tree_clean(src_m, pl_stage / meta_dir)
                     for sk_key in pspec.skills:
                         sk_spec = self.catalog.skills[sk_key]
-                        if sk_spec.directory.is_dir():
+                        if "codex" in sk_spec.targets and sk_spec.directory.is_dir():
                             copy_tree_clean(sk_spec.directory, pl_stage / "skills" / sk_spec.name)
                     for sub in CONTENT_DIRS:
                         sub_src = pspec.directory / sub

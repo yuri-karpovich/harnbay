@@ -268,6 +268,106 @@ priority = 20
         self.assertFalse((self.reg_core / "rules/testing-guide.md").exists())
         self.assertNotIn("testing-guide", (proj / ".harnbay.toml").read_text(encoding="utf-8") if (proj / ".harnbay.toml").exists() else "")
 
+    def test_per_skill_driver_targets_in_whole_plugins_and_standalone_projects(self) -> None:
+        # 1. Restrict `acme-suite:time-sheet` to `agy,claude` (excluding `codex`, like an "ask-codex" skill!)
+        rc, t_out, err = self._run(
+            "registry", "targets", "skills.acme-suite:time-sheet", "agy,claude", "--registry", "core", "--json"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(t_out)["targets"], ["agy", "claude"])
+
+        # Case A: Whole plugin `acme-suite = true` enabled in a project
+        whole_proj = self.home / "projects/whole-demo"
+        whole_proj.mkdir(parents=True)
+        (whole_proj / ".harnbay.toml").write_text("[plugins]\nacme-suite = true\n", encoding="utf-8")
+
+        rc, _, err = self._run("build")
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self._run("-C", str(whole_proj), "up")
+        self.assertEqual(rc, 0, err)
+
+        # AGY staged plugin MUST contain both skills (`acme-tickets` and `time-sheet`)
+        agy_pl = self.home / ".harnbay/store/agy-plugins/acme-suite/skills"
+        self.assertTrue((agy_pl / "acme-tickets/SKILL.md").is_file())
+        self.assertTrue((agy_pl / "time-sheet/SKILL.md").is_file())
+
+        # Codex staged plugin MUST omit `time-sheet` while keeping `acme-tickets`!
+        codex_pl = self.home / ".codex/plugins/cache/acme-tools/acme-suite/1.0.0/skills"
+        self.assertTrue((codex_pl / "acme-tickets/SKILL.md").is_file())
+        self.assertFalse((codex_pl / "time-sheet").exists(), "Codex must not receive a skill restricted to agy,claude!")
+
+        # Claude keeps `acme-suite@acme-tools = True` in `.claude/settings.local.json`
+        c_local = json.loads((whole_proj / ".claude/settings.local.json").read_text(encoding="utf-8"))
+        self.assertTrue(c_local["enabledPlugins"]["acme-suite@acme-tools"])
+
+        # Case B: Only `skills."acme-suite:time-sheet" = true` enabled per-project (without whole plugin)
+        solo_proj = self.home / "projects/solo-agy-claude"
+        solo_proj.mkdir(parents=True)
+        (solo_proj / ".harnbay.toml").write_text('[skills]\n"acme-suite:time-sheet" = true\n', encoding="utf-8")
+        rc, _, err = self._run("-C", str(solo_proj), "up")
+        self.assertEqual(rc, 0, err)
+
+        # Shared `.agents/skills/time-sheet` MUST NOT exist (otherwise Codex would discover it!);
+        # instead AGY loads it via `.agents/skills.json` -> `~/.harnbay/store/agy-skills/time-sheet`, and Claude via `.claude/skills/time-sheet`!
+        self.assertFalse((solo_proj / ".agents/skills/time-sheet").exists())
+        agy_skills_json = json.loads((solo_proj / ".agents/skills.json").read_text(encoding="utf-8"))
+        self.assertEqual(agy_skills_json["entries"][0]["include_only"], ["time-sheet"])
+        self.assertTrue((self.home / ".harnbay/store/agy-skills/time-sheet/SKILL.md").is_file())
+        self.assertTrue((solo_proj / ".claude/skills/time-sheet").is_symlink())
+        self.assertFalse((solo_proj / ".codex/skills/time-sheet").exists())
+
+        # Case C: Restrict `acme-suite:acme-tickets` to `codex` ONLY (excluding BOTH `agy` and `claude`!)
+        rc, _, err = self._run(
+            "registry", "targets", "skills.acme-suite:acme-tickets", "codex", "--registry", "core", "--json"
+        )
+        self.assertEqual(rc, 0, err)
+
+        codex_only_proj = self.home / "projects/solo-codex"
+        codex_only_proj.mkdir(parents=True)
+        (codex_only_proj / ".harnbay.toml").write_text('[skills]\n"acme-suite:acme-tickets" = true\n', encoding="utf-8")
+        rc, _, err = self._run("-C", str(codex_only_proj), "up")
+        self.assertEqual(rc, 0, err)
+
+        # Codex gets `.codex/skills/acme-tickets`, while `.agents/skills/` and `.claude/skills/` stay empty!
+        self.assertTrue((codex_only_proj / ".codex/skills/acme-tickets").is_symlink())
+        self.assertFalse((codex_only_proj / ".agents/skills/acme-tickets").exists())
+        self.assertFalse((codex_only_proj / ".claude/skills/acme-tickets").exists())
+
+        # Reconciling `whole_proj` (`acme-suite = true`) now auto-decomposes `acme-suite` for Claude Code
+        # so Claude receives ONLY `time-sheet` in `.claude/skills/` and NOT `acme-tickets`!
+        rc, _, err = self._run("build")
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self._run("-C", str(whole_proj), "up")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((self.home / ".harnbay/store/agy-plugins/acme-suite/skills/acme-tickets").exists())
+        self.assertFalse((whole_proj / ".claude/settings.local.json").exists())
+        self.assertTrue((whole_proj / ".claude/skills/time-sheet").is_symlink())
+        self.assertFalse((whole_proj / ".claude/skills/acme-tickets").exists())
+
+        # Verify TUI tree shows `[drivers:agy,claude]` subtitle and reset via `all` works cleanly
+        cat = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+        tui = TuiModel(cat, whole_proj, ("agy", "codex", "claude"), Store(cat), HistoryManager(self.home), initial_mode="studio")
+        tui.set_all_tree_expanded(True)
+        ts_node = next(n for n in tui.tree_nodes() if n.key == "acme-suite:time-sheet")
+        self.assertEqual(ts_node.targets, ("agy", "claude"))
+        self.assertIn("drivers:agy,claude", ts_node.subtitle)
+
+        tui.studio_set_targets(["all"], reg_name="core", node=ts_node)
+        self.assertEqual(tui.catalog.skills["acme-suite:time-sheet"].targets, ("agy", "codex", "claude"))
+
+        # Verify SKILL.md YAML frontmatter `targets: [agy, claude]` works automatically when no override is set
+        fm_skill_md = self.home / "mps/acme-tools/plugins/acme-suite/skills/time-sheet/SKILL.md"
+        orig_md = fm_skill_md.read_text(encoding="utf-8")
+        fm_skill_md.write_text(
+            "---\nname: time-sheet\ndescription: Track hours\ntargets: [agy, claude]\n---\nBody\n",
+            encoding="utf-8",
+        )
+        try:
+            cat_fm = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+            self.assertEqual(cat_fm.skills["acme-suite:time-sheet"].targets, ("agy", "claude"))
+        finally:
+            fm_skill_md.write_text(orig_md, encoding="utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()

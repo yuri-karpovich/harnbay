@@ -14,9 +14,10 @@ from .base import (
     bundled_servers_for_whole_plugins,
     select_active_rule_pairs,
     select_extra_rules,
+    select_global_standalone_skills,
     select_project_mcps,
     select_rule_symlinks,
-    select_standalone_skills,
+    split_agy_project_skills,
 )
 
 
@@ -61,6 +62,12 @@ class AgyDriver:
                 path=agy_root / "mcp_config.json",
                 client="agy",
                 payload={"mcpServers": direct_mcps},
+            ),
+            FileOp(
+                kind="symlink_dir",
+                path=agy_root / "skills",
+                client="agy",
+                payload=select_global_standalone_skills(catalog, base_profile, "agy"),
             ),
         ]
 
@@ -113,16 +120,28 @@ class AgyDriver:
             )
         )
 
-        # 3. Decomposed / standalone skills via .agents/skills/ symlinks (shared with Codex)
-        skill_links = select_standalone_skills(
-            catalog, profile, base_profile, "agy", global_additive_only=True
-        )
+        # 3. Decomposed / standalone skills: shared `.agents/skills/` (agy+codex) + `.agents/skills.json` (agy-only)
+        shared_skill_links, agy_only_skills = split_agy_project_skills(catalog, profile, base_profile)
         ops.append(
             FileOp(
                 kind="symlink_dir",
                 path=agents_dir / "skills",
                 client="agy",
-                payload=skill_links,
+                payload=shared_skill_links,
+            )
+        )
+        skill_entries = (
+            [{"path": str(store.agy_skills_dir), "include_only": agy_only_skills}]
+            if agy_only_skills
+            else []
+        )
+        ops.append(
+            FileOp(
+                kind="json_merge",
+                path=agents_dir / "skills.json",
+                client="agy",
+                payload={},
+                list_merges={"entries": skill_entries},
             )
         )
 

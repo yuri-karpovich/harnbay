@@ -10,8 +10,10 @@ from .base import (
     Capabilities,
     Diagnostic,
     bundled_servers_for_whole_plugins,
+    claude_intact_whole_plugins,
     select_active_rule_pairs,
     select_extra_rules,
+    select_global_standalone_skills,
     select_project_mcps,
     select_rule_symlinks,
     select_standalone_skills,
@@ -64,12 +66,24 @@ class ClaudeDriver:
             )
         )
 
+        base_claude_whole = claude_intact_whole_plugins(catalog, base_profile.whole_plugins, base_profile)
+        ops.append(
+            FileOp(
+                kind="symlink_dir",
+                path=claude_root / "skills",
+                client="claude",
+                payload=select_global_standalone_skills(
+                    catalog, base_profile, "claude", covered_plugins=base_claude_whole
+                ),
+            )
+        )
+
         enabled_map: dict[str, bool] = {}
         for full_id, pspec in sorted(catalog.plugins_by_id.items()):
             if "claude" not in pspec.targets:
                 continue
             is_on = (
-                pspec.name in base_profile.whole_plugins
+                pspec.name in base_claude_whole
                 and (base_profile.plugins[pspec.name].variant or pspec.marketplace) == pspec.marketplace
             )
             if not pspec.fetched and not is_on:
@@ -84,7 +98,7 @@ class ClaudeDriver:
             )
         )
 
-        bundled = bundled_servers_for_whole_plugins(catalog, base_profile.whole_plugins, base_profile, "claude")
+        bundled = bundled_servers_for_whole_plugins(catalog, base_claude_whole, base_profile, "claude")
         direct_mcps: dict[str, Any] = {}
         for srv, item in sorted(base_profile.mcp.items()):
             if not item.enabled or "claude" not in item.targets or srv in bundled:
@@ -114,18 +128,21 @@ class ClaudeDriver:
         store: Store,
     ) -> list[FileOp]:
         # 1. Project plugin overrides in .claude/settings.local.json (preserves `permissions`)
+        base_claude_whole = claude_intact_whole_plugins(catalog, base_profile.whole_plugins, base_profile)
+        prof_claude_whole = claude_intact_whole_plugins(catalog, profile.whole_plugins, profile)
+
         plugin_toggles: dict[str, bool] = {}
-        for pname in sorted(profile.whole_plugins - base_profile.whole_plugins):
+        for pname in sorted(prof_claude_whole - base_claude_whole):
             p_item = profile.plugins[pname]
             if "claude" in p_item.targets:
                 mp = p_item.variant or catalog.plugins_by_name[pname][0].marketplace
                 plugin_toggles[f"{pname}@{mp}"] = True
-        for pname in sorted(base_profile.whole_plugins - profile.whole_plugins):
+        for pname in sorted(base_claude_whole - prof_claude_whole):
             b_item = base_profile.plugins[pname]
             if "claude" in b_item.targets:
                 mp = b_item.variant or catalog.plugins_by_name[pname][0].marketplace
                 plugin_toggles[f"{pname}@{mp}"] = False
-        for pname in sorted(profile.whole_plugins & base_profile.whole_plugins):
+        for pname in sorted(prof_claude_whole & base_claude_whole):
             b_mp = base_profile.plugins[pname].variant or catalog.plugins_by_name[pname][0].marketplace
             p_mp = profile.plugins[pname].variant or catalog.plugins_by_name[pname][0].marketplace
             if b_mp != p_mp and "claude" in profile.plugins[pname].targets:
@@ -133,7 +150,13 @@ class ClaudeDriver:
                 plugin_toggles[f"{pname}@{p_mp}"] = True
 
         direct_specs, disabled_base = select_project_mcps(
-            catalog, profile, base_profile, "claude", global_additive_only=False
+            catalog,
+            profile,
+            base_profile,
+            "claude",
+            global_additive_only=False,
+            whole_plugins_override=prof_claude_whole,
+            base_whole_plugins_override=base_claude_whole,
         )
         denied_entries = [{"serverName": srv} for srv in disabled_base]
 
@@ -166,7 +189,13 @@ class ClaudeDriver:
 
         # 3. Decomposed/standalone skills in .claude/skills/
         skill_links = select_standalone_skills(
-            catalog, profile, base_profile, "claude", global_additive_only=False
+            catalog,
+            profile,
+            base_profile,
+            "claude",
+            global_additive_only=False,
+            covered_plugins_override=prof_claude_whole,
+            base_covered_plugins_override=base_claude_whole,
         )
         ops.append(
             FileOp(

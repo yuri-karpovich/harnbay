@@ -56,6 +56,7 @@ from .registry_ops import (
     find_toml_section_line,
     move_native_item_between_registries,
     set_item_tags_in_registry,
+    set_item_targets_in_registry,
 )
 from .resolver import resolve_profile
 from .store import Store
@@ -64,7 +65,9 @@ from .toml_edit import append_catalog_mcp_text, patch_harnbay_toml_text
 EXPECTED_GIT_IGNORES = (
     CONFIG_FILENAME,
     ".codex/config.toml",
+    ".codex/skills/",
     ".agents/plugins.json",
+    ".agents/skills.json",
     ".agents/mcp_config.json",
     ".agents/skills/",
     f".agents/rules/{APP_NAME}.md",
@@ -825,7 +828,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "reg_action",
         nargs="?",
         default="status",
-        choices=("status", "list", "tui", "tree", "add", "remove", "use", "pull", "new-rule", "tag", "mv", "rm"),
+        choices=("status", "list", "tui", "tree", "add", "remove", "use", "pull", "new-rule", "tag", "targets", "mv", "rm"),
         help="Registry action (default: status)",
     )
     p_reg_mgmt.add_argument("target", nargs="?", help="Registry name or item key (`rules.foo`, `mcp.bar@var`)")
@@ -1536,6 +1539,38 @@ def run_cli(
                     print(f"✓ Updated #tags for {grp_t}.{key_t} in registry {reg_used.name!r}.", file=out)
                 return 0
 
+            if reg_act == "targets":
+                grp_drv, key_drv, _ = _parse_registry_item_spec(getattr(ns, "target", None))
+                pos_drvs = getattr(ns, "source", None) or "all"
+                drv_list = [x.strip() for x in pos_drvs.replace(",", " ").split() if x.strip()]
+                reg_used, clean_drvs = set_item_targets_in_registry(
+                    catalog,
+                    reg_name=getattr(ns, "target_registry", None),
+                    section=grp_drv,
+                    key=key_drv,
+                    targets=drv_list,
+                )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "action": "registry-targets",
+                                "item": f"{grp_drv}.{key_drv}",
+                                "targets": list(clean_drvs),
+                                "registry": reg_used.name,
+                            },
+                            indent=2,
+                        ),
+                        file=out,
+                    )
+                else:
+                    print(
+                        f"✓ Updated target drivers for {grp_drv}.{key_drv} -> {', '.join(clean_drvs)} (registry={reg_used.name}).",
+                        file=out,
+                    )
+                return 0
+
             if reg_act == "mv":
                 dst_r = getattr(ns, "to_registry", None)
                 if not dst_r:
@@ -1941,6 +1976,7 @@ def run_cli(
                 "registry": origin_reg,
                 "overridden_registries": list(overridden_regs),
                 "tags": list(item.tags),
+                "targets": list(item.targets),
                 "runtime": runtime_info,
                 "steps": [
                     {

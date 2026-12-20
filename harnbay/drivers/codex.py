@@ -15,8 +15,9 @@ from .base import (
     bundled_servers_for_whole_plugins,
     select_active_rule_pairs,
     select_extra_rules,
+    select_global_standalone_skills,
     select_project_mcps,
-    select_standalone_skills,
+    split_codex_project_skills,
     toml_quote,
 )
 
@@ -227,6 +228,12 @@ class CodexDriver:
         return [
             FileOp(kind="write_text", path=codex_root / "AGENTS.md", client="codex", payload=agents_md),
             FileOp(kind="write_text", path=cfg_path, client="codex", payload=new_toml),
+            FileOp(
+                kind="symlink_dir",
+                path=codex_root / "skills",
+                client="codex",
+                payload=select_global_standalone_skills(catalog, base_profile, "codex"),
+            ),
         ]
 
     def plan_project(
@@ -299,8 +306,8 @@ class CodexDriver:
         if block_body:
             tomllib.loads(block_body)
 
-        skill_links = select_standalone_skills(
-            catalog, profile, base_profile, "codex", global_additive_only=False
+        shared_skill_links, codex_only_links = split_codex_project_skills(
+            catalog, profile, base_profile
         )
 
         return [
@@ -315,7 +322,13 @@ class CodexDriver:
                 kind="symlink_dir",
                 path=project / ".agents" / "skills",
                 client="codex",
-                payload=skill_links,
+                payload=shared_skill_links,
+            ),
+            FileOp(
+                kind="symlink_dir",
+                path=project / ".codex" / "skills",
+                client="codex",
+                payload=codex_only_links,
             ),
         ]
 

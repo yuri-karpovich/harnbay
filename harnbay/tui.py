@@ -27,6 +27,7 @@ from .models import (
     APP_NAME,
     CLI_NAME,
     CONFIG_FILENAME,
+    VALID_CLIENTS,
     ConfigError,
     DependencyError,
     HarnbayError,
@@ -46,6 +47,7 @@ from .registry_ops import (
     move_native_item_between_registries,
     replace_toml_sections,
     set_item_tags_in_registry,
+    set_item_targets_in_registry,
 )
 from .resolver import resolve_profile
 from .store import Store
@@ -98,6 +100,7 @@ STUDIO_HELP_LINES = [
     "e                Edit isolated TOML block for selected native MCP or rule in $EDITOR",
     "n                Create new native Rule (or @variant) or MCP in registry",
     "t                Edit #tags (native item tags or [tags.*] override for 🔒 plugins/skills)",
+    "T                Restrict client drivers (agy, codex, claude) for a skill or plugin ([compat.*_targets])",
     "m                Move native Rule or MCP (with files) to another registry",
     "x                Delete native Rule or MCP (checks active project .harnbay.toml files first)",
     f"P                Rebuild Store, refresh catalog.index.json & sync projects ({CLI_NAME} build + up --all)",
@@ -639,6 +642,8 @@ class TuiModel:
                 hdr.append(f"Registry: {target.origin_registry}{ov_s}")
             if target.tags:
                 hdr.append("Tags: " + " ".join(f"#{t}" for t in target.tags))
+            if target.section in ("skills", "plugins"):
+                hdr.append("Drivers: " + ", ".join(target.targets))
             if target.edit_path is not None:
                 ln_s = f" (line {target.edit_line})" if target.edit_line and target.edit_line > 1 else ""
                 hdr.append(f"Edit target: {short_home_path(target.edit_path, home)}{ln_s}")
@@ -669,6 +674,8 @@ class TuiModel:
             meta_bits.append("tags: " + " ".join(f"#{t}" for t in item.tags))
         if item.via_plugin:
             meta_bits.append(f"via: {item.via_plugin}")
+        if target.section in ("skills", "plugins") and set(target.targets) != set(VALID_CLIENTS):
+            meta_bits.append("drivers: " + ",".join(target.targets))
         if meta_bits:
             hdr.append(" · ".join(meta_bits))
         if not item.steps:
@@ -775,6 +782,30 @@ class TuiModel:
         self.studio_needs_rebuild = True
         self.status_message = f"✓ Updated #tags for {target.section}.{target.key} in {reg.name!r}"
         return reg
+
+    def studio_set_targets(
+        self,
+        targets: list[str],
+        *,
+        reg_name: str | None = None,
+        node: TreeNode | None = None,
+    ) -> tuple[RegistrySpec, tuple[str, ...]]:
+        target = node or self.selected_tree_node()
+        if target is None or target.section not in ("skills", "plugins") or not target.key:
+            raise ConfigError("Select a skill or plugin node to configure supported client drivers.")
+        reg, clean_t = set_item_targets_in_registry(
+            self.catalog,
+            reg_name=reg_name or self.active_studio_registry,
+            section=target.section,
+            key=target.key,
+            targets=targets,
+        )
+        self.reload_from_disk(reload_catalog=True, keep_drafts=True)
+        self.studio_needs_rebuild = True
+        self.status_message = (
+            f"✓ Set drivers for {target.section}.{target.key} -> {', '.join(clean_t)} (registry={reg.name})"
+        )
+        return reg, clean_t
 
     def studio_move_to_registry(self, dst_reg_name: str, *, node: TreeNode | None = None) -> dict[str, Any]:
         target = node or self.selected_tree_node()
@@ -1040,6 +1071,8 @@ class TuiModel:
             meta_bits.append("tags: " + " ".join(f"#{t}" for t in item.tags))
         if item.via_plugin:
             meta_bits.append(f"via: {item.via_plugin}")
+        if target.section in ("skills", "plugins") and set(target.targets) != set(VALID_CLIENTS):
+            meta_bits.append("drivers: " + ",".join(target.targets))
         if meta_bits:
             lines.append(" · ".join(meta_bits))
 
@@ -1783,7 +1816,7 @@ def run_curses_tui(model: TuiModel) -> int:
                 _safe_addstr(stdscr, h - 2, 1, model.status_message, c_warn if is_studio else c_title)
 
             footer_keys = (
-                "[o] Edit  [e] Edit TOML  [n] New  [t] Tags  [m] Move Reg  [x] Del  [[/]] Reg  [P] Rebuild & Sync  [g] Project  [?] Help  [Q] Quit"
+                "[o] Edit  [e] TOML  [n] New  [t] Tags  [T] Drivers  [m] Move  [x] Del  [[/]] Reg  [P] Rebuild  [g] Project  [?] Help  [Q] Quit"
                 if is_studio
                 else "[Space] Toggle  [→/←] Tree  [m] Move  [[/]] Layer  [o] Edit  [S] Diagram  [v] Diff  [P] Apply  [g] Studio  [?] Help  [Q] Quit"
             )
@@ -1839,6 +1872,9 @@ def run_curses_tui(model: TuiModel) -> int:
                         elif kind_now == "tags":
                             t_list = [x.strip() for x in val_s.replace(",", " ").split() if x.strip()]
                             model.studio_set_tags(t_list)
+                        elif kind_now == "targets":
+                            drv_list = [x.strip() for x in val_s.replace(",", " ").split() if x.strip()]
+                            model.studio_set_targets(drv_list)
                         elif kind_now == "move_reg" and val_s:
                             reg_names = [r.name for r in model.catalog.registries]
                             picked_reg = reg_names[int(val_s) - 1] if (val_s.isdigit() and 1 <= int(val_s) <= len(reg_names)) else val_s
@@ -2120,6 +2156,13 @@ def run_curses_tui(model: TuiModel) -> int:
                         studio_prompt_kind = "tags"
                         studio_prompt_label = f"Tags for {sel_n.section}.{sel_n.key} (space/comma separated, empty clears): "
                         studio_prompt_buf = ", ".join(sel_n.tags)
+                    elif key == "T":
+                        sel_n = model.selected_tree_node()
+                        if sel_n is None or sel_n.section not in ("skills", "plugins") or not sel_n.key:
+                            raise ConfigError("Select a skill or plugin to configure target drivers (agy, codex, claude).")
+                        studio_prompt_kind = "targets"
+                        studio_prompt_label = f"Drivers for {sel_n.section}.{sel_n.key} (agy, codex, claude; 'all' resets): "
+                        studio_prompt_buf = ", ".join(sel_n.targets)
                     elif key == "m":
                         sel_n = model.selected_tree_node()
                         if sel_n is None or not sel_n.is_native or sel_n.section not in ("rules", "mcp"):

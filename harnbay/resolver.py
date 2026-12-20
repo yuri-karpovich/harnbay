@@ -452,6 +452,17 @@ def resolve_profile(
         )
         if skills_intact and mcps_intact:
             whole_plugins.add(pname)
+            if (
+                "claude" in catalog.clients
+                and "claude" in pspec.targets
+                and any("claude" not in catalog.skills[sk].targets for sk in pspec.skills)
+            ):
+                for sk in pspec.skills:
+                    if "claude" in catalog.skills[sk].targets and catalog.skills[sk].escapes_skill_dir:
+                        raise ConfigError(
+                            f"Plugin {pname!r} excludes Claude on a sibling skill, requiring decomposition in Claude Code, "
+                            f"but skill {sk!r} uses relative paths outside its folder."
+                        )
         else:
             decomposed_plugins.add(pname)
             for sk in pspec.skills:

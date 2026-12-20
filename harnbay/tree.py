@@ -8,7 +8,7 @@ from typing import Any
 
 from .catalog import Catalog
 from .diagram import short_home_path
-from .models import CONFIG_FILENAME, ResolvedItem, ResolvedProfile
+from .models import CONFIG_FILENAME, VALID_CLIENTS, ResolvedItem, ResolvedProfile
 from .preview import resolve_item_source
 from .registry_ops import find_toml_section_line
 from .store import Store
@@ -39,6 +39,7 @@ class TreeNode:
     local_value: bool | str | None = None
     source_label: str = ""
     tags: tuple[str, ...] = ()
+    targets: tuple[str, ...] = VALID_CLIENTS
     edit_path: Path | None = None
     edit_line: int | None = None
     toml_headers: tuple[str, ...] = ()
@@ -190,12 +191,18 @@ def build_hierarchy_tree(
                 sk_spec = catalog.skills[sk_key]
                 sk_item = profile.skills.get(sk_key) if profile else None
                 sk_loc = _loc_val("skills", sk_key)
+                sk_drv_sub = (
+                    f"[drivers:{','.join(sk_spec.targets)}]"
+                    if set(sk_spec.targets) != set(VALID_CLIENTS)
+                    else ""
+                )
                 sk_node = TreeNode(
                     node_id=f"plugin_skill:{pspec.full_id}:{sk_key}",
                     parent_id=f"plugin:{pspec.full_id}",
                     depth=3,
                     kind="plugin_skill",
                     title=f"skill: {sk_spec.name}",
+                    subtitle=sk_drv_sub,
                     is_native=False,
                     origin_registry=pspec.origin_registry,
                     section="skills",
@@ -204,6 +211,7 @@ def build_hierarchy_tree(
                     local_value=sk_loc,
                     source_label=_src_lbl(sk_item, sk_loc),
                     tags=sk_spec.tags,
+                    targets=sk_spec.targets,
                 )
                 pl_children.append(_RawNode(sk_node, []))
 
@@ -256,6 +264,8 @@ def build_hierarchy_tree(
                 cnt_bits.append(f"{len(pspec.mcp_servers)} mcp")
             if pspec.has_hooks:
                 cnt_bits.append("hook")
+            if set(pspec.targets) != set(VALID_CLIENTS):
+                cnt_bits.append("drivers:" + ",".join(pspec.targets))
             p_sub = f"({', '.join(cnt_bits)})" if cnt_bits else ""
 
             p_node = TreeNode(
@@ -277,6 +287,7 @@ def build_hierarchy_tree(
                 local_value=p_loc,
                 source_label=_src_lbl(p_item, p_loc),
                 tags=pspec.tags,
+                targets=pspec.targets,
             )
             p_nodes.append(_RawNode(p_node, pl_children))
 
@@ -648,6 +659,7 @@ def build_hierarchy_tree(
             sk_item = profile.skills.get(sk.key) if profile else None
             sk_loc = _loc_val("skills", sk.key)
             sk_md = sk.directory / "SKILL.md"
+            st_sub = f"[drivers:{','.join(sk.targets)}]" if set(sk.targets) != set(VALID_CLIENTS) else ""
             sk_nodes.append(
                 _RawNode(
                     TreeNode(
@@ -656,6 +668,7 @@ def build_hierarchy_tree(
                         depth=1,
                         kind="standalone_skill",
                         title=sk.key,
+                        subtitle=st_sub,
                         is_native=sk.is_native,
                         origin_registry=sk.origin_registry,
                         section="skills",
@@ -664,6 +677,7 @@ def build_hierarchy_tree(
                         local_value=sk_loc,
                         source_label=_src_lbl(sk_item, sk_loc),
                         tags=sk.tags,
+                        targets=sk.targets,
                         edit_path=sk_md if sk.is_native else None,
                         edit_line=1 if sk.is_native else None,
                     ),

@@ -1177,6 +1177,7 @@ def load_catalog(
     retired_marketplaces_acc: set[str] = set()
     retired_plugins_acc: set[str] = set()
     plugin_targets: dict[str, tuple[str, ...]] = {}
+    skill_targets: dict[str, tuple[str, ...]] = {}
     agy_hooks: dict[str, Path] = {}
     plugin_mcp_variants: dict[str, dict[str, str]] = {}
 
@@ -1283,6 +1284,7 @@ def load_catalog(
             compat,
             {
                 "plugin_targets",
+                "skill_targets",
                 "agy_session_start_hooks",
                 "plugin_mcp_variants",
                 "ignore_plugin_mcps",
@@ -1296,9 +1298,16 @@ def load_catalog(
         retired_plugins_acc.update(expect_str_list(compat, "retired_plugins"))
 
         for pname, tlist in expect_table(compat, "plugin_targets").items():
-            if not isinstance(tlist, list) or not all(isinstance(c, str) and c in VALID_CLIENTS for c in tlist):
+            if not isinstance(tlist, list) or not tlist or not all(isinstance(c, str) and c in VALID_CLIENTS for c in tlist):
                 raise ConfigError(f"Invalid compat.plugin_targets for {pname!r}.")
-            plugin_targets[pname] = tuple(tlist)
+            plugin_targets[pname] = tuple(dict.fromkeys(tlist))
+
+        for sk_ref, tlist in expect_table(compat, "skill_targets").items():
+            if not isinstance(tlist, list) or not tlist or not all(isinstance(c, str) and c in VALID_CLIENTS for c in tlist):
+                raise ConfigError(
+                    f"Invalid compat.skill_targets for {sk_ref!r} (expected non-empty subset of {VALID_CLIENTS})."
+                )
+            skill_targets[sk_ref] = tuple(dict.fromkeys(tlist))
 
         for pname, hpath in expect_table(compat, "agy_session_start_hooks").items():
             if not isinstance(hpath, str):
@@ -1679,19 +1688,25 @@ def load_catalog(
         # 9. Standalone skills [skills]
         for sk_name, sk_val in expect_table(raw, "skills").items():
             validate_name(sk_name, "skill")
+            inline_sk_targets: tuple[str, ...] | None = None
             if isinstance(sk_val, str):
                 sk_path_str = sk_val
                 inline_sk_tags: tuple[str, ...] = ()
             elif isinstance(sk_val, dict):
-                reject_unknown_keys(sk_val, {"path", "tags"}, f"skills.{sk_name}")
+                reject_unknown_keys(sk_val, {"path", "tags", "targets"}, f"skills.{sk_name}")
                 if not isinstance(sk_val.get("path"), str):
                     raise ConfigError(f"[skills.{sk_name}] requires a 'path' string.")
                 sk_path_str = sk_val["path"]
                 inline_sk_tags = expect_tags(sk_val, "tags", f"skills.{sk_name}")
+                if "targets" in sk_val:
+                    raw_st = sk_val["targets"]
+                    if not isinstance(raw_st, list) or not raw_st or not all(isinstance(c, str) and c in VALID_CLIENTS for c in raw_st):
+                        raise ConfigError(f"Invalid targets in [skills.{sk_name}] (expected subset of {VALID_CLIENTS}).")
+                    inline_sk_targets = tuple(dict.fromkeys(raw_st))
             else:
-                raise ConfigError(f"[skills.{sk_name}] must be a path string or table {{ path = ..., tags = [...] }}.")
+                raise ConfigError(f"[skills.{sk_name}] must be a path string or table {{ path = ..., tags = [...], targets = [...] }}.")
             sk_dir = expand_path(sk_path_str, resolved_home, reg_dir)
-            standalone_skill_defs[sk_name] = (sk_dir, inline_sk_tags, reg_name, sk_dir.is_relative_to(reg_dir))
+            standalone_skill_defs[sk_name] = (sk_dir, inline_sk_tags, inline_sk_targets, reg_name, sk_dir.is_relative_to(reg_dir))
 
         # 10. Dependencies [deps]
         for subj, dcfg in expect_table(raw, "deps").items():
@@ -1817,7 +1832,21 @@ def load_catalog(
     skills: dict[str, SkillSpec] = {}
     skills_short: dict[str, list[SkillSpec]] = {}
 
-    for sk_name, (sk_dir, inline_sk_tags, sk_reg_name, sk_is_native) in standalone_skill_defs.items():
+    def _parse_frontmatter_targets(fm_dict: dict[str, Any]) -> tuple[str, ...] | None:
+        raw_fm_t = fm_dict.get("x-targets") if "x-targets" in fm_dict else fm_dict.get("targets")
+        if raw_fm_t is None:
+            return None
+        if isinstance(raw_fm_t, str):
+            cand = [x.strip() for x in raw_fm_t.split(",") if x.strip()]
+        elif isinstance(raw_fm_t, list):
+            cand = [str(x).strip() for x in raw_fm_t if str(x).strip()]
+        else:
+            return None
+        if cand and all(c in VALID_CLIENTS for c in cand):
+            return tuple(dict.fromkeys(cand))
+        return None
+
+    for sk_name, (sk_dir, inline_sk_tags, inline_sk_targets, sk_reg_name, sk_is_native) in standalone_skill_defs.items():
         sk_md = sk_dir / "SKILL.md"
         if not sk_md.is_file():
             raise ConfigError(f"Missing SKILL.md in {sk_dir}.")
@@ -1825,12 +1854,20 @@ def load_catalog(
         fm, _ = strip_frontmatter(text)
         hints = _extract_allowed_mcp_hints(fm.get("allowed-tools"), known_plugin_names)
         final_sk_tags = skill_tag_overrides.get(sk_name, inline_sk_tags)
+        fm_targets = _parse_frontmatter_targets(fm)
+        eff_sk_targets = (
+            skill_targets.get(sk_name)
+            or skill_targets.get(sk_dir.name)
+            or inline_sk_targets
+            or fm_targets
+            or VALID_CLIENTS
+        )
         spec = SkillSpec(
             key=sk_name,
             name=sk_dir.name,
             directory=sk_dir,
             tags=final_sk_tags,
-            targets=VALID_CLIENTS,
+            targets=eff_sk_targets,
             allowed_mcp_hints=hints,
             escapes_skill_dir=_skill_escapes_dir(text),
             fetched=True,
@@ -1868,6 +1905,13 @@ def load_catalog(
                     sk_tags = skill_tag_overrides[sk_folder.name]
                 else:
                     sk_tags = p_tags
+                fm_targets = _parse_frontmatter_targets(fm)
+                eff_sk_targets = (
+                    skill_targets.get(sk_key)
+                    or skill_targets.get(sk_folder.name)
+                    or fm_targets
+                    or targets
+                )
                 sk_spec = SkillSpec(
                     key=sk_key,
                     name=sk_folder.name,
@@ -1876,7 +1920,7 @@ def load_catalog(
                     plugin_id=full_id,
                     marketplace=mp_src.name,
                     tags=sk_tags,
-                    targets=targets,
+                    targets=eff_sk_targets,
                     allowed_mcp_hints=hints,
                     escapes_skill_dir=_skill_escapes_dir(text),
                     fetched=True,
@@ -1993,6 +2037,7 @@ def load_catalog(
             validate_name(sk_short, "skill")
             sk_key = f"{pname}:{sk_short}"
             sk_tags = skill_tag_overrides.get(sk_key, skill_tag_overrides.get(sk_short, p_tags))
+            eff_stub_targets = skill_targets.get(sk_key) or skill_targets.get(sk_short) or targets
             sk_spec = SkillSpec(
                 key=sk_key,
                 name=sk_short,
@@ -2001,7 +2046,7 @@ def load_catalog(
                 plugin_id=full_id,
                 marketplace=mp_src.name,
                 tags=sk_tags,
-                targets=targets,
+                targets=eff_stub_targets,
                 fetched=False,
                 origin_registry=mp_src.origin_registry,
                 is_native=mp_src.is_native,

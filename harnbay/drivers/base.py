@@ -61,6 +61,24 @@ def bundled_servers_for_whole_plugins(
     return bundled
 
 
+def claude_intact_whole_plugins(
+    catalog: Catalog,
+    whole_plugins: frozenset[str],
+    profile: ResolvedProfile,
+) -> frozenset[str]:
+    """Return whole plugins that do not exclude `claude` on any of their skills."""
+    intact: set[str] = set()
+    for pname in whole_plugins:
+        p_item = profile.plugins.get(pname)
+        if not p_item or not p_item.enabled or "claude" not in p_item.targets:
+            continue
+        mp = p_item.variant or catalog.plugins_by_name[pname][0].marketplace
+        pspec = catalog.plugins_by_id[f"{pname}@{mp}"]
+        if all("claude" in catalog.skills[sk].targets for sk in pspec.skills):
+            intact.add(pname)
+    return frozenset(intact)
+
+
 def select_project_mcps(
     catalog: Catalog,
     profile: ResolvedProfile,
@@ -68,15 +86,19 @@ def select_project_mcps(
     client: str,
     *,
     global_additive_only: bool,
+    whole_plugins_override: frozenset[str] | None = None,
+    base_whole_plugins_override: frozenset[str] | None = None,
 ) -> tuple[dict[str, McpVariantSpec], list[str]]:
-    active_whole = set(profile.whole_plugins)
+    prof_whole = whole_plugins_override if whole_plugins_override is not None else profile.whole_plugins
+    base_whole = base_whole_plugins_override if base_whole_plugins_override is not None else base_profile.whole_plugins
+    active_whole = set(prof_whole)
     if global_additive_only:
-        active_whole |= set(base_profile.whole_plugins)
+        active_whole |= set(base_whole)
     bundled = bundled_servers_for_whole_plugins(catalog, frozenset(active_whole), profile, client)
     if global_additive_only:
-        bundled |= bundled_servers_for_whole_plugins(catalog, base_profile.whole_plugins, base_profile, client)
+        bundled |= bundled_servers_for_whole_plugins(catalog, base_whole, base_profile, client)
 
-    base_bundled = bundled_servers_for_whole_plugins(catalog, base_profile.whole_plugins, base_profile, client)
+    base_bundled = bundled_servers_for_whole_plugins(catalog, base_whole, base_profile, client)
     base_direct = {
         srv
         for srv, b_item in base_profile.mcp.items()
@@ -105,6 +127,31 @@ def select_project_mcps(
     return direct_specs, sorted(disabled_base)
 
 
+def select_global_standalone_skills(
+    catalog: Catalog,
+    base_profile: ResolvedProfile,
+    client: str,
+    *,
+    covered_plugins: frozenset[str] | None = None,
+) -> dict[str, Path]:
+    covered = set(covered_plugins if covered_plugins is not None else base_profile.whole_plugins)
+    links: dict[str, Path] = {}
+    for sk_key, item in sorted(base_profile.skills.items()):
+        if not item.enabled or client not in item.targets:
+            continue
+        sk_spec = catalog.skills[sk_key]
+        if sk_spec.plugin and sk_spec.plugin in covered:
+            continue
+        if not sk_spec.fetched or not sk_spec.directory.is_dir():
+            continue
+        if sk_spec.name in links and links[sk_spec.name] != sk_spec.directory:
+            raise ConfigError(
+                f"Skill directory collision on {sk_spec.name!r}: {links[sk_spec.name]} vs {sk_spec.directory}."
+            )
+        links[sk_spec.name] = sk_spec.directory
+    return links
+
+
 def select_standalone_skills(
     catalog: Catalog,
     profile: ResolvedProfile,
@@ -112,10 +159,18 @@ def select_standalone_skills(
     client: str,
     *,
     global_additive_only: bool,
+    covered_plugins_override: frozenset[str] | None = None,
+    base_covered_plugins_override: frozenset[str] | None = None,
 ) -> dict[str, Path]:
-    covered_plugins = set(profile.whole_plugins)
+    prof_cov = covered_plugins_override if covered_plugins_override is not None else profile.whole_plugins
+    base_cov = base_covered_plugins_override if base_covered_plugins_override is not None else base_profile.whole_plugins
+    covered_plugins = set(prof_cov)
     if global_additive_only:
-        covered_plugins |= set(base_profile.whole_plugins)
+        covered_plugins |= set(base_cov)
+
+    global_direct_links = select_global_standalone_skills(
+        catalog, base_profile, client, covered_plugins=base_cov
+    )
 
     links: dict[str, Path] = {}
     for sk_key, item in sorted(profile.skills.items()):
@@ -124,12 +179,52 @@ def select_standalone_skills(
         sk_spec = catalog.skills[sk_key]
         if sk_spec.plugin and sk_spec.plugin in covered_plugins:
             continue
+        if sk_spec.name in global_direct_links and global_direct_links[sk_spec.name] == sk_spec.directory:
+            continue
         if sk_spec.name in links and links[sk_spec.name] != sk_spec.directory:
             raise ConfigError(
                 f"Skill directory collision on {sk_spec.name!r}: {links[sk_spec.name]} vs {sk_spec.directory}."
             )
         links[sk_spec.name] = sk_spec.directory
     return links
+
+
+def split_agy_project_skills(
+    catalog: Catalog,
+    profile: ResolvedProfile,
+    base_profile: ResolvedProfile,
+) -> tuple[dict[str, Path], list[str]]:
+    """Split project skills for AGY into shared `.agents/skills` (agy+codex) and `.agents/skills.json` (agy-only)."""
+    all_agy = select_standalone_skills(catalog, profile, base_profile, "agy", global_additive_only=True)
+    shared_links: dict[str, Path] = {}
+    agy_only_names: list[str] = []
+    by_dir = {sk.directory: sk for sk in catalog.skills.values()}
+    for name, sdir in sorted(all_agy.items()):
+        sk_spec = by_dir.get(sdir)
+        if sk_spec is not None and "codex" not in sk_spec.targets:
+            agy_only_names.append(name)
+        else:
+            shared_links[name] = sdir
+    return shared_links, sorted(agy_only_names)
+
+
+def split_codex_project_skills(
+    catalog: Catalog,
+    profile: ResolvedProfile,
+    base_profile: ResolvedProfile,
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Split project skills for Codex into shared `.agents/skills` (agy+codex) and `.codex/skills` (codex-only)."""
+    all_codex = select_standalone_skills(catalog, profile, base_profile, "codex", global_additive_only=False)
+    shared_links: dict[str, Path] = {}
+    codex_only_links: dict[str, Path] = {}
+    by_dir = {sk.directory: sk for sk in catalog.skills.values()}
+    for name, sdir in sorted(all_codex.items()):
+        sk_spec = by_dir.get(sdir)
+        if sk_spec is not None and "agy" not in sk_spec.targets:
+            codex_only_links[name] = sdir
+        else:
+            shared_links[name] = sdir
+    return shared_links, codex_only_links
 
 
 def select_active_rule_pairs(profile: ResolvedProfile) -> list[tuple[str, str]]:
