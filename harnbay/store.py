@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .catalog import Catalog
+from .catalog import Catalog, expand_at_imports, strip_frontmatter
 from .models import APP_NAME, McpVariantSpec, PluginSpec, ResolvedProfile
 
 CONTENT_DIRS = (
@@ -26,6 +26,41 @@ CONTENT_DIRS = (
 )
 IGNORED_NAMES = {"__pycache__", ".DS_Store", ".git", "node_modules"}
 MANAGED_MARKER = f".managed-by-{APP_NAME}"
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    start = pattern.find("{")
+    end = pattern.find("}", start + 1)
+    if start == -1 or end == -1:
+        return [pattern]
+    head, tail = pattern[:start], pattern[end + 1 :]
+    out: list[str] = []
+    for alt in pattern[start + 1 : end].split(","):
+        out.extend(_expand_braces(f"{head}{alt.strip()}{tail}"))
+    return out
+
+
+def agy_globs(paths: list[str]) -> str:
+    """Convert Claude `paths:` patterns to AGY's comma-separated `globs` (matched against absolute paths)."""
+    globs: list[str] = []
+    for raw in paths:
+        for pat in _expand_braces(raw.strip()):
+            if not pat:
+                continue
+            if not pat.startswith(("/", "**/")):
+                pat = f"**/{pat.removeprefix('./')}"
+            if pat not in globs:
+                globs.append(pat)
+    return ", ".join(globs)
+
+
+def render_agy_rule(path: Path, reference_dirs: tuple[Path, ...]) -> str:
+    fm, body = strip_frontmatter(path.read_text(encoding="utf-8"))
+    body = expand_at_imports(body, path, {}, reference_dirs)
+    paths = fm.get("paths") if isinstance(fm.get("paths"), list) else []
+    globs = agy_globs([str(p) for p in paths])
+    header = f"---\ntrigger: glob\nglobs: {globs}\n---\n" if globs else "---\ntrigger: always_on\n---\n"
+    return f"{header}\n{body.strip()}\n"
 
 
 def dir_digest(path: Path, ignore_extra: set[str] | None = None) -> str:
@@ -154,6 +189,7 @@ class Store:
         self.launchers_dir = self.root / "launchers"
         self.agy_catalog_dir = self.root / "agy-plugins"
         self.agy_skills_dir = self.root / "agy-skills"
+        self.agy_rules_dir = self.root / "agy-rules"
         self.codex_mp_dir = self.root / "codex-marketplaces"
         self.hooks_dir = self.root / "hooks"
         self.rule_refs_dir = self.root / "rule-references"
@@ -272,35 +308,52 @@ class Store:
                         self.hooks_dir.mkdir(parents=True, exist_ok=True)
                         hp.write_bytes(raw)
                         hp.chmod(0o755)
-        changed.extend(self.build_agy_only_skills(dry_run=dry_run))
+        changed.extend(self.remove_legacy_agy_skills(dry_run=dry_run))
+        changed.extend(self.build_agy_rules(dry_run=dry_run))
         return changed
 
-    def build_agy_only_skills(self, *, dry_run: bool = False) -> list[Path]:
-        """Stage skills targeting `agy` without `codex` into `~/.harnbay/store/agy-skills/` for `.agents/skills.json`."""
+    def remove_legacy_agy_skills(self, *, dry_run: bool = False) -> list[Path]:
+        """Drop the obsolete `agy-skills/` staging dir: AGY skills are now copied into each project."""
+        if not self.agy_skills_dir.exists():
+            return []
+        if not dry_run:
+            shutil.rmtree(self.agy_skills_dir)
+        return [self.agy_skills_dir]
+
+    def agy_rule_path(self, rule_name: str, variant: str) -> Path:
+        return self.agy_rules_dir / f"{rule_name}--{variant}.md"
+
+    def build_agy_rules(self, *, dry_run: bool = False) -> list[Path]:
+        """Stage every fetched rule variant in AGY's rule format (managed copies are made from these files).
+
+        AGY treats a `.agents/rules/*.md` file without `trigger:` frontmatter as manual (never loaded), and it does
+        not understand Claude's `paths:`; `@./...` imports are expanded the same way as for Codex.
+        """
         if "agy" not in self.catalog.clients:
             return []
         changed: list[Path] = []
-        expected_names: dict[str, Path] = {}
-        for sk_spec in sorted(self.catalog.skills.values(), key=lambda s: s.key):
-            if not sk_spec.fetched or not sk_spec.directory.is_dir():
-                continue
-            if "agy" in sk_spec.targets and "codex" not in sk_spec.targets:
-                if sk_spec.name not in expected_names:
-                    expected_names[sk_spec.name] = sk_spec.directory
-
-        for sk_name, src_dir in sorted(expected_names.items()):
-            dst = self.agy_skills_dir / sk_name
-            if self._sync_staged_dir(src_dir, dst, dry_run=dry_run):
-                changed.append(dst)
-
-        if self.agy_skills_dir.is_dir():
-            for child in sorted(self.agy_skills_dir.iterdir()):
-                if child.name.startswith("."):
+        expected: set[str] = set()
+        for rentry in self.catalog.rules.values():
+            for vname, vspec in rentry.variants.items():
+                if not vspec.fetched or not vspec.path.is_file():
                     continue
-                if child.name not in expected_names:
+                dst = self.agy_rule_path(rentry.name, vname)
+                expected.add(dst.name)
+                text = render_agy_rule(vspec.path, self.catalog.rule_reference_dirs)
+                if dst.is_file() and dst.read_text(encoding="utf-8") == text:
+                    continue
+                changed.append(dst)
+                if not dry_run:
+                    self.agy_rules_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(f".tmp-{dst.name}")
+                    tmp.write_text(text, encoding="utf-8")
+                    os.replace(tmp, dst)
+        if self.agy_rules_dir.is_dir():
+            for child in sorted(self.agy_rules_dir.iterdir()):
+                if child.name not in expected:
                     changed.append(child)
                     if not dry_run:
-                        shutil.rmtree(child) if child.is_dir() else child.unlink()
+                        child.unlink() if not child.is_dir() else shutil.rmtree(child)
         return changed
 
     def build_rule_references(self, *, dry_run: bool = False) -> list[Path]:

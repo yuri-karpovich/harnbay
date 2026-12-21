@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,9 +17,13 @@ from .base import (
     select_extra_rules,
     select_global_standalone_skills,
     select_project_mcps,
-    select_rule_symlinks,
-    split_agy_project_skills,
+    select_standalone_skills,
 )
+
+# AGY only loads workspace customizations that physically live inside the workspace root: absolute or `~/`
+# paths in `plugins.json` / `skills.json` and symlinks pointing outside are rejected or silently ignored.
+# Project plugins, skills and rules are therefore delivered as managed copies under `.agents/`.
+MANAGED_COPIES_DIR = APP_NAME
 
 
 class AgyDriver:
@@ -64,7 +69,7 @@ class AgyDriver:
                 payload={"mcpServers": direct_mcps},
             ),
             FileOp(
-                kind="symlink_dir",
+                kind="vendor_dir",
                 path=agy_root / "skills",
                 client="agy",
                 payload=select_global_standalone_skills(catalog, base_profile, "agy"),
@@ -81,15 +86,25 @@ class AgyDriver:
     ) -> list[FileOp]:
         ops: list[FileOp] = []
         agents_dir = project / ".agents"
+        copies_dir = agents_dir / MANAGED_COPIES_DIR
+        copies_rel = f".agents/{MANAGED_COPIES_DIR}"
 
-        # 1. Whole non-base plugins via .agents/plugins.json
+        # 1. Whole non-base plugins: managed copies + `.agents/plugins.json` (workspace-relative entry)
         project_plugins = sorted(
             pname
             for pname in (profile.whole_plugins - base_profile.whole_plugins)
             if "agy" in profile.plugins[pname].targets
         )
+        ops.append(
+            FileOp(
+                kind="vendor_dir",
+                path=copies_dir / "plugins",
+                client="agy",
+                payload={pname: store.agy_catalog_dir / pname for pname in project_plugins},
+            )
+        )
         entries_payload = (
-            [{"path": str(store.agy_catalog_dir), "include_only": project_plugins}]
+            [{"path": f"{copies_rel}/plugins", "include_only": project_plugins}]
             if project_plugins
             else []
         )
@@ -120,19 +135,20 @@ class AgyDriver:
             )
         )
 
-        # 3. Decomposed / standalone skills: shared `.agents/skills/` (agy+codex) + `.agents/skills.json` (agy-only)
-        shared_skill_links, agy_only_skills = split_agy_project_skills(catalog, profile, base_profile)
+        # 3. Decomposed / standalone skills: managed copies + `.agents/skills.json` (workspace-relative entry).
+        # `.agents/skills/` symlinks belong to Codex; AGY ignores them, so there are no duplicates.
+        agy_skills = select_standalone_skills(catalog, profile, base_profile, "agy", global_additive_only=True)
         ops.append(
             FileOp(
-                kind="symlink_dir",
-                path=agents_dir / "skills",
+                kind="vendor_dir",
+                path=copies_dir / "skills",
                 client="agy",
-                payload=shared_skill_links,
+                payload=agy_skills,
             )
         )
         skill_entries = (
-            [{"path": str(store.agy_skills_dir), "include_only": agy_only_skills}]
-            if agy_only_skills
+            [{"path": f"{copies_rel}/skills", "include_only": sorted(agy_skills)}]
+            if agy_skills
             else []
         )
         ops.append(
@@ -164,19 +180,24 @@ class AgyDriver:
             )
         )
 
-        # 5. Project-specific extra / variant rules via namespaced symlinks in .agents/rules/
+        # 5. Project-specific extra / variant rules as managed copies of AGY-formatted rules in .agents/rules/
         # (prefixed with `harnbay--` so repo-committed `.agents/rules/*.md` files never collide)
-        extra_rules = select_extra_rules(profile, base_profile)
-        rules_dir = agents_dir / "rules"
-        rule_links = select_rule_symlinks(
-            catalog, extra_rules, store, prefix=f"{APP_NAME}--", target_dir=rules_dir
-        )
+        rule_copies: dict[str, Path] = {}
+        for rname, vname in select_extra_rules(profile, base_profile):
+            rentry = catalog.rules.get(rname)
+            if rentry is None or vname not in rentry.variants:
+                continue
+            vspec = rentry.variants[vname]
+            if vspec.fetched and vspec.path.is_file():
+                rule_copies[f"{APP_NAME}--{rname}.md"] = store.agy_rule_path(rname, vname)
+        if rule_copies and store.rule_refs_dir.is_dir():
+            rule_copies["references"] = store.rule_refs_dir
         ops.append(
             FileOp(
-                kind="symlink_dir",
-                path=rules_dir,
+                kind="vendor_dir",
+                path=agents_dir / "rules",
                 client="agy",
-                payload=rule_links,
+                payload=rule_copies,
             )
         )
         return ops
@@ -186,8 +207,52 @@ class AgyDriver:
         agy_bin = shutil.which("agy")
         if not agy_bin:
             diags.append(Diagnostic("agy", "warn", "`agy` binary not found in PATH."))
-            return diags
-        res = subprocess.run([agy_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        ver = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else "unknown"
-        diags.append(Diagnostic("agy", "ok", f"Detected Antigravity CLI ({ver})."))
+        else:
+            res = subprocess.run([agy_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ver = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else "unknown"
+            diags.append(Diagnostic("agy", "ok", f"Detected Antigravity CLI ({ver})."))
+        if project is not None and project.resolve() != catalog.home_dir.resolve():
+            diags.extend(self.lint_project(project))
+        return diags
+
+    def lint_project(self, project: Path) -> list[Diagnostic]:
+        """Static check of `.agents/` against AGY's workspace-root boundary (no client run, no log parsing)."""
+        diags: list[Diagnostic] = []
+        agents_dir = project / ".agents"
+        root = project.resolve()
+        for cfg_name in ("plugins.json", "skills.json"):
+            cfg = agents_dir / cfg_name
+            if not cfg.is_file():
+                continue
+            try:
+                doc = json.loads(cfg.read_text(encoding="utf-8") or "{}")
+            except json.JSONDecodeError as exc:
+                diags.append(Diagnostic("agy", "error", f"{cfg} is not valid JSON: {exc}"))
+                continue
+            for section in ("entries", "inherits"):
+                for entry in doc.get(section) or []:
+                    raw = str(entry.get("path", "")) if isinstance(entry, dict) else ""
+                    if not raw:
+                        continue
+                    target = Path(raw).expanduser() if raw.startswith(("/", "~")) else project / raw
+                    if not target.resolve().is_relative_to(root):
+                        diags.append(
+                            Diagnostic(
+                                "agy",
+                                "error",
+                                f"{cfg}: {section} path {raw!r} is outside the project; AGY ignores it "
+                                f"(run `{CLI_NAME} up` to rewrite managed entries).",
+                            )
+                        )
+        for sub in ("rules", "plugins", f"{MANAGED_COPIES_DIR}/plugins", f"{MANAGED_COPIES_DIR}/skills"):
+            d = agents_dir / sub
+            if not d.is_dir():
+                continue
+            links = sorted(c.name for c in d.iterdir() if c.is_symlink())
+            if links:
+                diags.append(
+                    Diagnostic("agy", "warn", f"{d}: symlinked items are invisible to AGY: {', '.join(links)}.")
+                )
+        if not diags:
+            diags.append(Diagnostic("agy", "ok", f"{agents_dir} only references paths inside the project."))
         return diags

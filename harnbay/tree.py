@@ -1053,7 +1053,7 @@ def build_hierarchy_tree(
                 preview_title="Registry-Native Rules",
                 preview_body=(
                     "Cross-client Markdown rules stored natively inside harnbay registries.\n"
-                    "Delivered as canonical symlinks in Claude Code (.claude/rules/harnbay/) and Antigravity (.agents/rules/),\n"
+                    "Delivered as canonical symlinks in Claude Code (.claude/rules/harnbay/), as managed copies in Antigravity (.agents/rules/),\n"
                     "and rendered with @./... import expansion for OpenAI Codex."
                 ),
             ),

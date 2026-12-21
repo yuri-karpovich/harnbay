@@ -17,7 +17,11 @@ from .reconciler import (
     PlannedChange,
     ReconcilePlan,
     canonical_json_hash,
+    copy_source_digest,
+    copy_state_text,
     file_state_digest,
+    materialize_copy,
+    remove_path,
     sha256_text,
 )
 
@@ -62,7 +66,7 @@ def _write_atomic_symlink(path: Path, target: str) -> None:
 
 
 def _cleanup_empty_managed_dirs(path: Path, stop_at: Path) -> None:
-    managed_dir_names = {"skills", "rules", APP_NAME, ".agents", ".codex", ".claude"}
+    managed_dir_names = {"skills", "rules", "plugins", APP_NAME, ".agents", ".codex", ".claude"}
     cur = path.parent
     while cur != stop_at and cur.name in managed_dir_names:
         try:
@@ -77,15 +81,29 @@ def _cleanup_empty_managed_dirs(path: Path, stop_at: Path) -> None:
 
 def _apply_state_to_path(path: Path, kind: str, text: str, stop_at: Path) -> None:
     if kind == "absent":
-        if path.is_symlink() or path.is_file():
-            path.unlink()
+        if path.is_symlink() or path.exists():
+            remove_path(path)
             _cleanup_empty_managed_dirs(path, stop_at)
     elif kind == "symlink":
+        if path.is_dir() and not path.is_symlink():
+            remove_path(path)
         _write_atomic_symlink(path, text)
     elif kind == "file":
         _write_atomic_text(path, text, default_mode=0o600)
+    elif kind == "copy":
+        materialize_copy(Path(json.loads(text)["source"]), path)
     else:
         raise ValueError(f"Unexpected state kind {kind!r}")
+
+
+def _current_kind_text(path: Path, recorded_source: str = "") -> tuple[str, str]:
+    if path.is_symlink():
+        return "symlink", os.readlink(path)
+    if path.is_dir():
+        return "copy", copy_state_text(recorded_source, copy_source_digest(path))
+    if path.is_file():
+        return "file", path.read_text(encoding="utf-8", errors="surrogateescape")
+    return "absent", ""
 
 
 class HistoryManager:
@@ -150,6 +168,8 @@ class HistoryManager:
                             rec["before_sha256"] = sha256_text(chg.before_text)
                         elif chg.before_kind == "symlink":
                             rec["before_target"] = chg.before_text
+                        elif chg.before_kind == "copy":
+                            rec["before_copy"] = chg.before_text
 
                         if chg.after_kind == "file":
                             af = after_dir / slot
@@ -159,6 +179,8 @@ class HistoryManager:
                             rec["after_sha256"] = sha256_text(chg.after_text)
                         elif chg.after_kind == "symlink":
                             rec["after_target"] = chg.after_text
+                        elif chg.after_kind == "copy":
+                            rec["after_copy"] = chg.after_text
                     manifest_items.append(rec)
 
                 if plan.prev_state_text is not None:
@@ -341,24 +363,32 @@ class HistoryManager:
                     raise OwnershipConflictError(
                         f"Path {path} was created after {entry_id}; pass --force to remove on restore."
                     )
-                cur_kind = "symlink" if path.is_symlink() else ("file" if path.is_file() else "absent")
-                cur_text = os.readlink(path) if cur_kind == "symlink" else (path.read_text(encoding="utf-8") if cur_kind == "file" else "")
+                cur_kind, cur_text = _current_kind_text(path)
             elif a_kind == "symlink":
                 if not path.is_symlink() or os.readlink(path) != rec["after_target"]:
                     if not force:
                         raise OwnershipConflictError(
                             f"Symlink {path} changed since {entry_id}; pass --force to restore."
                         )
-                cur_kind = "symlink" if path.is_symlink() else ("file" if path.is_file() else "absent")
-                cur_text = os.readlink(path) if cur_kind == "symlink" else (path.read_text(encoding="utf-8") if cur_kind == "file" else "")
+                cur_kind, cur_text = _current_kind_text(path)
+            elif a_kind == "copy":
+                after_copy = json.loads(rec["after_copy"])
+                cur_digest = copy_source_digest(path) if not path.is_symlink() else "SYMLINK"
+                if cur_digest != after_copy["digest"] and not force:
+                    raise OwnershipConflictError(
+                        f"Managed copy {path} changed since {entry_id}; pass --force to restore."
+                    )
+                if path.is_symlink() or not path.exists():
+                    cur_kind, cur_text = _current_kind_text(path)
+                else:
+                    cur_kind, cur_text = "copy", copy_state_text(after_copy["source"], cur_digest)
             elif a_kind == "file":
                 if not path.is_file() or sha256_text(path.read_text(encoding="utf-8")) != rec["after_sha256"]:
                     if not force:
                         raise OwnershipConflictError(
                             f"File {path} was modified after {entry_id}; pass --force to overwrite on restore."
                         )
-                cur_kind = "file" if path.is_file() else ("symlink" if path.is_symlink() else "absent")
-                cur_text = path.read_text(encoding="utf-8") if cur_kind == "file" else (os.readlink(path) if cur_kind == "symlink" else "")
+                cur_kind, cur_text = _current_kind_text(path)
             else:
                 raise ValueError(f"Unknown after_kind {a_kind!r}")
 
@@ -366,6 +396,8 @@ class HistoryManager:
                 target_text = ""
             elif b_kind == "symlink":
                 target_text = rec["before_target"]
+            elif b_kind == "copy":
+                target_text = rec["before_copy"]
             else:
                 target_text = (before_dir / slot).read_text(encoding="utf-8")
 

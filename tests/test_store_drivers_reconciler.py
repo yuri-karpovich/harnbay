@@ -148,8 +148,15 @@ class StoreDriversAndReconcilerTests(unittest.TestCase):
         a_ops = {op.path: op for op in agy_drv.plan_project(self.catalog, corp, prof, self.base, self.store)}
         self.assertEqual(
             a_ops[corp / ".agents/plugins.json"].list_merges["entries"],
-            [{"path": str(self.store.agy_catalog_dir), "include_only": ["tracker-toolkit"]}],
+            [{"path": ".agents/harnbay/plugins", "include_only": ["tracker-toolkit"]}],
         )
+        self.assertEqual(a_ops[corp / ".agents/harnbay/plugins"].kind, "vendor_dir")
+        self.assertEqual(
+            a_ops[corp / ".agents/harnbay/plugins"].payload,
+            {"tracker-toolkit": self.store.agy_catalog_dir / "tracker-toolkit"},
+        )
+        self.assertEqual(a_ops[corp / ".agents/rules"].kind, "vendor_dir")
+        self.assertNotIn(corp / ".agents/skills", a_ops, "AGY must not rely on symlinks in .agents/skills")
         agy_mcps = a_ops[corp / ".agents/mcp_config.json"].payload["mcpServers"]
         self.assertEqual(set(agy_mcps.keys()), {"browser-devtools", "github"})
         self.assertIn(corp / ".agents/rules", a_ops)

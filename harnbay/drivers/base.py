@@ -189,25 +189,6 @@ def select_standalone_skills(
     return links
 
 
-def split_agy_project_skills(
-    catalog: Catalog,
-    profile: ResolvedProfile,
-    base_profile: ResolvedProfile,
-) -> tuple[dict[str, Path], list[str]]:
-    """Split project skills for AGY into shared `.agents/skills` (agy+codex) and `.agents/skills.json` (agy-only)."""
-    all_agy = select_standalone_skills(catalog, profile, base_profile, "agy", global_additive_only=True)
-    shared_links: dict[str, Path] = {}
-    agy_only_names: list[str] = []
-    by_dir = {sk.directory: sk for sk in catalog.skills.values()}
-    for name, sdir in sorted(all_agy.items()):
-        sk_spec = by_dir.get(sdir)
-        if sk_spec is not None and "codex" not in sk_spec.targets:
-            agy_only_names.append(name)
-        else:
-            shared_links[name] = sdir
-    return shared_links, sorted(agy_only_names)
-
-
 def split_codex_project_skills(
     catalog: Catalog,
     profile: ResolvedProfile,

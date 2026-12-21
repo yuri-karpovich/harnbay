@@ -251,9 +251,12 @@ For machine-specific overrides that should never be committed to Git, place extr
 
 | Client | Global Base (`hb build`) | Per-Project (`hb up`) |
 |---|---|---|
-| **Antigravity (`agy`)** | `~/.gemini/config/AGENTS.md`<br>`~/.gemini/config/mcp_config.json`<br>`~/.gemini/config/plugins/` *(base plugins only)* | `.agents/plugins.json` *(points to `~/.harnbay/store/agy-plugins`)*<br>`.agents/mcp_config.json`<br>`.agents/skills/<skill>` *(symlinks)*<br>`.agents/rules/harnbay--<rule>.md` *(namespaced rule symlinks)*<br>`.agents/hooks.json` |
+| **Antigravity (`agy`)** | `~/.gemini/config/AGENTS.md`<br>`~/.gemini/config/mcp_config.json`<br>`~/.gemini/config/plugins/` *(base plugins only)*<br>`~/.gemini/config/skills/<skill>` *(managed copies)* | `.agents/harnbay/plugins/<plugin>` + `.agents/plugins.json` *(managed copies, workspace-relative entry)*<br>`.agents/harnbay/skills/<skill>` + `.agents/skills.json` *(managed copies)*<br>`.agents/mcp_config.json`<br>`.agents/rules/harnbay--<rule>.md` *(namespaced rule copies)*<br>`.agents/hooks.json` |
 | **OpenAI Codex (`codex`)** | `~/.codex/AGENTS.md`<br>`~/.codex/config.toml` *(preserves user settings, models & trust)*<br>`~/.codex/plugins/cache/` | `.codex/config.toml` *(managed `# >>> harnbay` block)*<br>`.agents/skills/<skill>` *(shared symlinks)* |
 | **Claude Code (`claude`)** | `~/.claude/CLAUDE.md`<br>`~/.claude/rules/<rule>.md` *(preserves `paths:` frontmatter)*<br>`~/.claude/settings.json` (`enabledPlugins`)<br>`~/.claude.json` *(global `mcpServers`, history-redacted)* | `.claude/settings.local.json` *(preserves `permissions`)*<br>`~/.claude.json` (`projects.<abs_path>.mcpServers`, history-redacted)<br>`.claude/skills/<skill>`<br>`.claude/rules/harnbay/<rule>.md` *(canonical overlay symlinks)* |
+
+> [!NOTE]
+> Antigravity only loads project customizations that physically live inside the project: absolute or `~/` paths in `.agents/plugins.json` / `.agents/skills.json` and symlinks pointing outside the workspace are rejected or silently ignored. harnbay therefore delivers AGY project plugins, skills and rules as **managed copies** (Codex and Claude Code keep symlinks). Rule copies are rendered in AGY's format: `trigger: always_on`, or `trigger: glob` + `globs` derived from Claude `paths:` (a rule without `trigger:` is never loaded by AGY), with `@./...` imports expanded. `hb build` refreshes them after the store changes. A copy edited by hand is never overwritten: `hb up` skips it with a warning, `hb status --json` reports it under `managed_copy_drift`, and it is adopted silently once its source contains the same edit (or replaced with `--force`). `hb doctor` statically checks `.agents/` for paths and symlinks AGY would ignore.
 
 ---
 
@@ -367,7 +370,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.4.2.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.5.0.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 

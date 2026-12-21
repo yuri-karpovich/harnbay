@@ -49,7 +49,7 @@ from .models import (
     ResolvedProfile,
 )
 from .preview import resolve_editor_command, resolve_item_source
-from .reconciler import PlannedChange, ReconcilePlan, build_reconcile_plan, file_state_digest
+from .reconciler import PlannedChange, ReconcilePlan, build_reconcile_plan, file_state_digest, find_copy_drift
 from .registry_ops import (
     create_native_rule,
     delete_native_item_from_registry,
@@ -75,6 +75,7 @@ EXPECTED_GIT_IGNORES = (
     f".agents/rules/{APP_NAME}--*.md",
     ".agents/rules/references",
     ".agents/hooks.json",
+    f".agents/{APP_NAME}/",
     ".claude/settings.local.json",
     ".claude/skills/",
     f".claude/rules/{APP_NAME}/",
@@ -222,6 +223,60 @@ def sync_store_and_global(
         "codex_store_updated": [str(p) for p in codex_changes],
         "global_files_updated": [str(c.path) for c in g_plan.changes],
     }
+
+
+def refresh_managed_copies(
+    catalog: Catalog,
+    clients: tuple[str, ...],
+    store: Store,
+    history: HistoryManager,
+    *,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """Re-sync managed copies (and only them) in every project that has some, after the store was rebuilt."""
+    state_dir = catalog.home_dir / STATE_DIR_NAME / "state" / "projects"
+    if not state_dir.is_dir():
+        return []
+    home_res = catalog.home_dir.resolve()
+    base_prof = resolve_profile(catalog, catalog.home_dir)
+    results: list[dict[str, Any]] = []
+    for sp in sorted(state_dir.glob("*.json")):
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        files = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(files, dict) or not any(e.get("kind") == "vendor_dir" for e in files.values()):
+            continue
+        scope = Path(str(data.get("scope", "")))
+        if not scope.is_dir() or scope.resolve() == home_res:
+            continue
+        try:
+            prof = resolve_profile(catalog, scope)
+            ops = []
+            for cl in clients:
+                ops.extend(DRIVERS[cl]().plan_project(catalog, scope, prof, base_prof, store))
+            plan = build_reconcile_plan(
+                home_dir=catalog.home_dir,
+                scope=scope,
+                ops=ops,
+                input_files=[*catalog.input_files, *base_prof.layer_files, *prof.layer_files],
+                force=force,
+                only_kinds=frozenset({"vendor_dir"}),
+            )
+            hid = history.commit(plan, action="build-refresh")
+            results.append(
+                {
+                    "project": str(scope),
+                    "changed": plan.has_changes,
+                    "history_id": hid,
+                    "files": [str(c.path) for c in plan.changes],
+                    "warnings": plan.warnings,
+                }
+            )
+        except HarnbayError as exc:
+            results.append({"project": str(scope), "changed": False, "history_id": None, "files": [], "warnings": [str(exc)]})
+    return results
 
 
 def _unfetched_sources_for_profile(catalog: Catalog, prof: ResolvedProfile) -> list[str]:
@@ -1804,6 +1859,7 @@ def run_cli(
                 fetched_sources = [*pulled_reg_names, *fetched_sources]
             store = Store(catalog)
             summary = sync_store_and_global(catalog, clients, store, history, force=force, action="build")
+            copy_refresh = refresh_managed_copies(catalog, clients, store, history, force=force)
             if json_mode:
                 print(
                     json.dumps(
@@ -1812,6 +1868,7 @@ def run_cli(
                             "action": "build",
                             "fetched_sources": fetched_sources,
                             **summary,
+                            "managed_copies_refreshed": copy_refresh,
                         },
                         indent=2,
                         ensure_ascii=False,
@@ -1830,6 +1887,11 @@ def run_cli(
                     f"✓ Store and global base synchronized (updated objects: {total_u}{fetch_note}, history_id={summary['history_id']}).",
                     file=out,
                 )
+                for rec in copy_refresh:
+                    if rec["changed"]:
+                        print(f"✓ {rec['project']}: refreshed {len(rec['files'])} managed copy(ies)", file=out)
+                    for w_msg in rec["warnings"]:
+                        print(f"  ⚠ {rec['project']}: {w_msg}", file=out)
             return 0
 
         if cmd == "set":
@@ -1970,7 +2032,9 @@ def run_cli(
 
             prof, base_prof, _, per_sync = _plan_project_for_clients(catalog, target_dir, clients, store, force=True)
             if json_mode:
-                print(json.dumps(profile_to_json_dict(catalog, prof, base_prof, per_sync), indent=2, ensure_ascii=False), file=out)
+                status_doc = profile_to_json_dict(catalog, prof, base_prof, per_sync)
+                status_doc["managed_copy_drift"] = find_copy_drift(home_dir, target_dir)
+                print(json.dumps(status_doc, indent=2, ensure_ascii=False), file=out)
             else:
                 print(
                     render_status_diagram(
@@ -2171,6 +2235,7 @@ def run_cli(
                         "changed": plan.has_changes,
                         "history_id": hid,
                         "files": [str(c.path) for c in plan.changes],
+                        "warnings": plan.warnings,
                     }
                 )
 
@@ -2194,6 +2259,8 @@ def run_cli(
                         )
                     else:
                         print(f"• {rec['project']}: already in sync", file=out)
+                    for w_msg in rec["warnings"]:
+                        print(f"  ⚠ {w_msg}", file=out)
             return 0
 
         if cmd == "doctor":
@@ -2314,6 +2381,16 @@ def run_cli(
             for cl in clients:
                 for d in DRIVERS[cl]().probe(catalog, target_dir):
                     checks.append({"level": d.level, "area": d.client, "message": d.message})
+
+            for drift_rec in find_copy_drift(home_dir, target_dir):
+                checks.append(
+                    {
+                        "level": "warn",
+                        "area": "copies",
+                        "message": f"Managed copy {drift_rec['path']} was edited (source: {drift_rec['source']}); "
+                        "harvest the edit into its source or re-run with --force.",
+                    }
+                )
 
             has_err = any(c["level"] == "error" for c in checks)
             if json_mode:

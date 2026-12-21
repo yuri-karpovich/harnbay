@@ -306,14 +306,29 @@ exclusive_tags = ["corp", "personal"]
         # AGY gets `harnbay--git.md` and Claude gets `.claude/rules/harnbay/git.md` while repo's `git.md` stays untouched!
         self.assertEqual((corp_repo / ".agents/rules/git.md").read_text(encoding="utf-8"), "# Repo-committed AGY git rule\n")
         self.assertEqual((corp_repo / ".claude/rules/git.md").read_text(encoding="utf-8"), "# Repo-committed Claude git rule\n")
-        self.assertEqual(Path(os.readlink(corp_repo / ".agents/rules/harnbay--git.md")).name, "git-corp.md")
+        self.assertFalse((corp_repo / ".agents/rules/harnbay--git.md").is_symlink())
+        self.assertEqual(
+            (corp_repo / ".agents/rules/harnbay--git.md").read_text(encoding="utf-8"),
+            "---\ntrigger: always_on\n---\n\n# Git (Corporate)\n"
+            "Never commit automatically; include ticket key.\nVerify CI pipeline before merge.\n",
+            "AGY rule copies need `trigger:` frontmatter (no trigger = manual) and expanded @imports",
+        )
+        self.assertTrue((corp_repo / ".agents/rules/references/corp-checklist.md").is_file())
+        self.assertFalse((corp_repo / ".agents/rules/references").is_symlink())
         self.assertEqual(Path(os.readlink(corp_repo / ".claude/rules/harnbay/git.md")).name, "git-corp.md")
         self.assertTrue((corp_repo / ".claude/rules/harnbay/references/corp-checklist.md").is_file())
 
-        self.assertEqual(Path(os.readlink(oss_repo / ".agents/rules/harnbay--git.md")).name, "git-personal.md")
+        self.assertFalse((oss_repo / ".agents/rules/harnbay--git.md").is_symlink())
+        self.assertIn(
+            (oss_repo / ".claude/rules/harnbay/git.md").read_text(encoding="utf-8").strip(),
+            (oss_repo / ".agents/rules/harnbay--git.md").read_text(encoding="utf-8"),
+        )
         self.assertEqual(Path(os.readlink(oss_repo / ".claude/rules/harnbay/git.md")).name, "git-personal.md")
 
-        self.assertEqual(Path(os.readlink(ts_repo / ".agents/rules/harnbay--git.md")).name, "git-corp.md")
+        self.assertEqual(
+            (ts_repo / ".agents/rules/harnbay--git.md").read_bytes(),
+            (corp_repo / ".agents/rules/harnbay--git.md").read_bytes(),
+        )
         # Codex `developer_instructions` in corp_repo expanded `@./references/corp-checklist.md`!
         corp_codex = tomllib.loads((corp_repo / ".codex/config.toml").read_text(encoding="utf-8"))
         self.assertIn("Verify CI pipeline before merge.", corp_codex["developer_instructions"])

@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import stat
 import subprocess
 import tomllib
@@ -21,8 +23,75 @@ MD_BEGIN = f"<!-- >>> {APP_NAME} (managed block — do not edit inside) -->"
 MD_END = f"<!-- <<< {APP_NAME} -->"
 
 
+COPY_IGNORED_NAMES = frozenset(
+    {"__pycache__", ".DS_Store", ".git", "node_modules", ".in_use", f".managed-by-{APP_NAME}"}
+)
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _copy_ignored(name: str) -> bool:
+    return name in COPY_IGNORED_NAMES or name.endswith(".pyc")
+
+
+def copy_source_digest(path: Path) -> str:
+    """Content digest of a file or directory as it is (or would be) materialized by a managed copy."""
+    if not path.exists():
+        return "MISSING"
+    h = hashlib.sha256()
+    if not path.is_dir():
+        mode = stat.S_IMODE(path.stat().st_mode)
+        h.update(f"F:{mode & 0o111}:".encode("utf-8") + path.read_bytes())
+        return "C:" + h.hexdigest()
+    for root, dirs, files in os.walk(path, followlinks=True):
+        dirs[:] = sorted(d for d in dirs if not _copy_ignored(d))
+        for fn in sorted(files):
+            if _copy_ignored(fn):
+                continue
+            fp = Path(root) / fn
+            try:
+                data = fp.read_bytes()
+                mode = stat.S_IMODE(fp.stat().st_mode)
+            except OSError:
+                continue
+            h.update(fp.relative_to(path).as_posix().encode("utf-8") + b"\0")
+            h.update(f"F:{mode & 0o111}:".encode("utf-8") + data + b"\n")
+    return "C:" + h.hexdigest()
+
+
+def remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def materialize_copy(source: Path, dest: Path) -> None:
+    """Atomically replace `dest` with a real (symlink-free) copy of `source`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{APP_NAME}-copy-{dest.name}-{secrets.token_hex(4)}"
+    try:
+        if source.is_dir():
+            shutil.copytree(
+                source,
+                tmp,
+                symlinks=False,
+                ignore=lambda _d, names: {n for n in names if _copy_ignored(n)},
+                ignore_dangling_symlinks=True,
+            )
+        else:
+            shutil.copy2(source, tmp)
+        remove_path(dest)
+        os.replace(tmp, dest)
+    except Exception:
+        remove_path(tmp)
+        raise
+
+
+def copy_state_text(source: str, digest: str) -> str:
+    return json.dumps({"source": source, "digest": digest}, sort_keys=True)
 
 
 def canonical_json_hash(value: Any) -> str:
@@ -127,6 +196,26 @@ def _fast_unsplit_index_bytes(git_root: Path, sig: tuple[int, int], idx_p: Path,
     return None
 
 
+def _git_tracked_set(git_root: Path, sig: tuple[int, int] | None) -> frozenset[str] | None:
+    cached = _GIT_TRACKED_CACHE.get(git_root)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    res = subprocess.run(
+        ["git", "-C", str(git_root), "ls-files", "-z"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if res.returncode != 0:
+        return None
+    tracked = frozenset(
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in res.stdout.split(b"\0")
+        if entry
+    )
+    _GIT_TRACKED_CACHE[git_root] = (sig, tracked)
+    return tracked
+
+
 def is_git_tracked(path: Path) -> bool:
     git_root = find_git_worktree_root(path)
     if git_root is None:
@@ -146,28 +235,47 @@ def is_git_tracked(path: Path) -> bool:
         raw_idx = _fast_unsplit_index_bytes(git_root, sig, idx_p, gdir)
         if raw_idx is not None and (rel.encode("utf-8") + b"\x00") not in raw_idx:
             return False
-    res = subprocess.run(
-        ["git", "-C", str(git_root), "ls-files", "-z"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if res.returncode != 0:
+    tracked = _git_tracked_set(git_root, sig)
+    return tracked is not None and rel in tracked
+
+
+def is_git_tracked_tree(path: Path) -> bool:
+    """True if `path` itself or any file below it is tracked by git."""
+    if is_git_tracked(path):
+        return True
+    git_root = find_git_worktree_root(path)
+    if git_root is None:
         return False
-    tracked = frozenset(
-        entry.decode("utf-8", errors="surrogateescape")
-        for entry in res.stdout.split(b"\0")
-        if entry
-    )
-    _GIT_TRACKED_CACHE[git_root] = (sig, tracked)
-    return rel in tracked
+    try:
+        rel = path.relative_to(git_root).as_posix()
+    except ValueError:
+        return False
+    sig, _, _ = _git_index_signature_and_path(git_root)
+    if sig == (0, 0):
+        return False
+    tracked = _git_tracked_set(git_root, sig)
+    prefix = rel + "/"
+    return tracked is not None and any(t.startswith(prefix) for t in tracked)
+
+
+def _render_state_lines(kind: str, text: str) -> list[str]:
+    if kind == "symlink":
+        return [f"<symlink -> {text}>\n"]
+    if kind == "copy":
+        data = json.loads(text)
+        src = data.get("source") or "unknown source"
+        return [f"<managed copy of {src} ({data.get('digest', '')[:14]})>\n"]
+    if kind == "file":
+        return text.splitlines(keepends=True)
+    return []
 
 
 @dataclass(frozen=True)
 class PlannedChange:
     path: Path
-    before_kind: str  # "absent" | "file" | "symlink"
+    before_kind: str  # "absent" | "file" | "symlink" | "copy"
     before_text: str
-    after_kind: str   # "absent" | "file" | "symlink"
+    after_kind: str   # "absent" | "file" | "symlink" | "copy"
     after_text: str
     redacted_history: bool = False
     partial_patch: dict[str, Any] | None = None
@@ -179,16 +287,8 @@ class PlannedChange:
     def unified_diff(self) -> str:
         if not self.changed:
             return ""
-        b_lines = (
-            [f"<symlink -> {self.before_text}>\n"]
-            if self.before_kind == "symlink"
-            else (self.before_text.splitlines(keepends=True) if self.before_kind == "file" else [])
-        )
-        a_lines = (
-            [f"<symlink -> {self.after_text}>\n"]
-            if self.after_kind == "symlink"
-            else (self.after_text.splitlines(keepends=True) if self.after_kind == "file" else [])
-        )
+        b_lines = _render_state_lines(self.before_kind, self.before_text)
+        a_lines = _render_state_lines(self.after_kind, self.after_text)
         if self.redacted_history and self.partial_patch is not None:
             b_lines = json.dumps(self.partial_patch.get("before"), indent=2, ensure_ascii=False).splitlines(keepends=True)
             a_lines = json.dumps(self.partial_patch.get("after"), indent=2, ensure_ascii=False).splitlines(keepends=True)
@@ -207,6 +307,7 @@ class ReconcilePlan:
     changes: list[PlannedChange] = field(default_factory=list)
     watched_inputs: dict[Path, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    copy_drift: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def has_changes(self) -> bool:
@@ -234,7 +335,10 @@ def coalesce_ops(ops: list[FileOp]) -> list[FileOp]:
     other_ops: list[FileOp] = []
 
     for op in ops:
-        if op.kind == "symlink_dir":
+        if op.kind == "vendor_dir":
+            rpath = op.path.resolve() if op.path.parent.exists() else op.path
+            other_ops.append(FileOp(kind="vendor_dir", path=rpath, client=op.client, payload=op.payload))
+        elif op.kind == "symlink_dir":
             rpath = op.path.resolve() if op.path.parent.exists() else op.path
             bucket = merged_symlinks.setdefault(rpath, {})
             if rpath not in symlink_order:
@@ -657,6 +761,122 @@ def _plan_symlink_dir(
     return changes, next_state
 
 
+def _current_copy_state(path: Path, recorded_source: str = "") -> tuple[str, str, str | None]:
+    """Return (kind, text, digest) of a managed-copy target as it is on disk."""
+    if path.is_symlink():
+        return "symlink", os.readlink(path), None
+    if path.exists():
+        digest = copy_source_digest(path)
+        return "copy", copy_state_text(recorded_source, digest), digest
+    return "absent", "", None
+
+
+def _copy_unmodified(cur_digest: str | None, rec: dict[str, str] | None) -> bool:
+    if rec is None or cur_digest is None:
+        return False
+    if cur_digest == rec.get("digest"):
+        return True
+    src = rec.get("source")
+    return bool(src) and cur_digest == copy_source_digest(Path(src))
+
+
+def find_copy_drift(home_dir: Path, scope: Path) -> list[dict[str, str]]:
+    """Managed copies recorded for `scope` whose content no longer matches what was written or their source."""
+    _, state = _load_scope_state(state_file_for_scope(home_dir.resolve(), scope.resolve()), scope.resolve())
+    drift: list[dict[str, str]] = []
+    for dir_str, entry in sorted(state.get("files", {}).items()):
+        if entry.get("kind") != "vendor_dir":
+            continue
+        for name, rec in sorted(entry.get("copies", {}).items()):
+            lp = Path(dir_str) / name
+            kind, _, cur_digest = _current_copy_state(lp, rec.get("source", ""))
+            if kind == "copy" and not _copy_unmodified(cur_digest, rec):
+                drift.append({"path": str(lp), "source": rec.get("source", "")})
+    return drift
+
+
+def _plan_vendor_dir(
+    op: FileOp,
+    prev_entry: dict[str, Any] | None,
+    *,
+    force: bool,
+) -> tuple[list[PlannedChange], dict[str, Any] | None, list[str], list[dict[str, str]]]:
+    """Plan real copies of sources as named entries of `op.path`.
+
+    Copies edited by hand are never overwritten or removed without `--force`: they are skipped with a warning
+    and reported as drift, so the rest of the project still reconciles.
+    """
+    dir_path = op.path
+    wanted: dict[str, Path] = {k: Path(v) for k, v in (op.payload or {}).items()}
+    prev_kind = (prev_entry or {}).get("kind")
+    prev_copies: dict[str, dict[str, str]] = dict((prev_entry or {}).get("copies", {})) if prev_kind == "vendor_dir" else {}
+    prev_links: dict[str, str] = dict((prev_entry or {}).get("symlinks", {})) if prev_kind == "symlink_dir" else {}
+
+    changes: list[PlannedChange] = []
+    warnings: list[str] = []
+    drift: list[dict[str, str]] = []
+    next_copies: dict[str, dict[str, str]] = {}
+
+    for name in sorted(set(prev_copies) | set(prev_links) | set(wanted)):
+        lp = dir_path / name
+        rec = prev_copies.get(name)
+        kind, cur_text, cur_digest = _current_copy_state(lp, (rec or {}).get("source", ""))
+        if kind != "absent" and is_git_tracked_tree(lp):
+            raise OwnershipConflictError(f"Refusing to manage git-tracked path: {lp}")
+        src = wanted.get(name)
+
+        if src is None:
+            if kind == "absent":
+                continue
+            if name in prev_links:
+                if kind == "symlink" or force:
+                    changes.append(PlannedChange(lp, kind, cur_text, "absent", ""))
+                continue
+            if kind == "copy" and (_copy_unmodified(cur_digest, rec) or force):
+                changes.append(PlannedChange(lp, kind, cur_text, "absent", ""))
+                continue
+            assert rec is not None
+            warnings.append(f"Kept edited managed copy {lp} (source: {rec['source']}); pass --force to remove it.")
+            drift.append({"path": str(lp), "source": rec["source"]})
+            next_copies[name] = rec
+            continue
+
+        want_digest = copy_source_digest(src)
+        if want_digest == "MISSING":
+            warnings.append(f"Source for managed copy {lp} is missing: {src}")
+            if rec is not None and kind != "absent":
+                next_copies[name] = rec
+            continue
+        want_text = copy_state_text(str(src), want_digest)
+
+        if kind == "absent":
+            changes.append(PlannedChange(lp, "absent", "", "copy", want_text))
+        elif kind == "symlink":
+            if name not in prev_links and not force:
+                warnings.append(f"Skipped managed copy {lp}: an unmanaged symlink exists there.")
+                continue
+            changes.append(PlannedChange(lp, "symlink", cur_text, "copy", want_text))
+        elif cur_digest == want_digest:
+            pass
+        elif _copy_unmodified(cur_digest, rec) or force:
+            changes.append(PlannedChange(lp, "copy", cur_text, "copy", want_text))
+        else:
+            if rec is not None:
+                warnings.append(
+                    f"Skipped edited managed copy {lp} (source: {rec['source']}); "
+                    "harvest the edit into its source or pass --force to overwrite."
+                )
+                drift.append({"path": str(lp), "source": rec["source"]})
+                next_copies[name] = rec
+            else:
+                warnings.append(f"Skipped managed copy {lp}: an unmanaged file or folder exists there.")
+            continue
+        next_copies[name] = {"source": str(src), "digest": want_digest}
+
+    next_state = {"kind": "vendor_dir", "copies": next_copies} if next_copies else None
+    return changes, next_state, warnings, drift
+
+
 def build_reconcile_plan(
     *,
     home_dir: Path,
@@ -665,6 +885,7 @@ def build_reconcile_plan(
     input_files: list[Path],
     warnings: list[str] | None = None,
     force: bool = False,
+    only_kinds: frozenset[str] | None = None,
 ) -> ReconcilePlan:
     resolved_home = home_dir.resolve()
     resolved_scope = scope.resolve()
@@ -673,13 +894,19 @@ def build_reconcile_plan(
     prev_files_map: dict[str, Any] = dict(prev_state.get("files", {}))
 
     coalesced = coalesce_ops(ops)
+    if only_kinds is not None:
+        coalesced = [op for op in coalesced if op.kind in only_kinds]
     op_paths = {str(op.path) for op in coalesced}
+    next_files_map: dict[str, Any] = {}
 
     for prev_path_str, p_entry in sorted(prev_files_map.items()):
         if prev_path_str in op_paths:
             continue
         p = Path(prev_path_str)
         kind = p_entry.get("kind")
+        if only_kinds is not None and kind not in only_kinds:
+            next_files_map[prev_path_str] = p_entry
+            continue
         if kind == "json_merge":
             coalesced.append(FileOp(kind="json_merge", path=p, client="cleanup", payload={}))
         elif kind == "text_block":
@@ -687,6 +914,8 @@ def build_reconcile_plan(
             coalesced.append(FileOp(kind="text_block", path=p, client="cleanup", payload="", comment_style=style))
         elif kind == "symlink_dir":
             coalesced.append(FileOp(kind="symlink_dir", path=p, client="cleanup", payload={}))
+        elif kind == "vendor_dir":
+            coalesced.append(FileOp(kind="vendor_dir", path=p, client="cleanup", payload={}))
 
     watched: dict[Path, str] = {}
     for inf in input_files:
@@ -695,7 +924,8 @@ def build_reconcile_plan(
         watched[state_path] = file_state_digest(state_path)
 
     all_changes: list[PlannedChange] = []
-    next_files_map: dict[str, Any] = {}
+    all_warnings: list[str] = list(warnings or [])
+    all_drift: list[dict[str, str]] = []
 
     for op in coalesced:
         p_str = str(op.path)
@@ -723,6 +953,15 @@ def build_reconcile_plan(
             all_changes.extend(s_changes)
             if n_state is not None:
                 next_files_map[p_str] = n_state
+        elif op.kind == "vendor_dir":
+            v_changes, n_state, v_warn, v_drift = _plan_vendor_dir(op, prev_entry, force=force)
+            for vc in v_changes:
+                watched[vc.path] = file_state_digest(vc.path)
+            all_changes.extend(v_changes)
+            all_warnings.extend(v_warn)
+            all_drift.extend(v_drift)
+            if n_state is not None:
+                next_files_map[p_str] = n_state
         else:
             raise ConfigError(f"Unknown FileOp kind: {op.kind!r}")
 
@@ -736,5 +975,6 @@ def build_reconcile_plan(
         next_state_text=next_state_text,
         changes=[c for c in all_changes if c.changed],
         watched_inputs=watched,
-        warnings=list(warnings or []),
+        warnings=all_warnings,
+        copy_drift=all_drift,
     )

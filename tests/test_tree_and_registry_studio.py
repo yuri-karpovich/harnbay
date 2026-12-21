@@ -447,11 +447,16 @@ priority = 20
         self.assertEqual(rc, 0, err)
 
         # Shared `.agents/skills/time-sheet` MUST NOT exist (otherwise Codex would discover it!);
-        # instead AGY loads it via `.agents/skills.json` -> `~/.harnbay/store/agy-skills/time-sheet`, and Claude via `.claude/skills/time-sheet`!
+        # instead AGY loads a real in-project copy via `.agents/skills.json` -> `.agents/harnbay/skills/time-sheet`,
+        # and Claude via `.claude/skills/time-sheet`!
         self.assertFalse((solo_proj / ".agents/skills/time-sheet").exists())
         agy_skills_json = json.loads((solo_proj / ".agents/skills.json").read_text(encoding="utf-8"))
-        self.assertEqual(agy_skills_json["entries"][0]["include_only"], ["time-sheet"])
-        self.assertTrue((self.home / ".harnbay/store/agy-skills/time-sheet/SKILL.md").is_file())
+        self.assertEqual(
+            agy_skills_json["entries"], [{"path": ".agents/harnbay/skills", "include_only": ["time-sheet"]}]
+        )
+        agy_copy = solo_proj / ".agents/harnbay/skills/time-sheet"
+        self.assertTrue((agy_copy / "SKILL.md").is_file())
+        self.assertFalse(agy_copy.is_symlink())
         self.assertTrue((solo_proj / ".claude/skills/time-sheet").is_symlink())
         self.assertFalse((solo_proj / ".codex/skills/time-sheet").exists())
 
