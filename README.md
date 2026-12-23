@@ -65,7 +65,7 @@ Run `hb` in any folder to open the interactive TUI — toggle plugins, individua
  LAYERS  [ 1: GLOBAL (~) ] ──▶ [ 2: GROUP (acme) ] ──▶  ● 3: PROJECT (billing) *   [[/]] layer · [g] Studio
  PROJECT MODE: PROJECT (billing) · File: ~/projects/acme/billing/.harnbay.toml · ★ 1 unapplied ([p] Apply)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
- Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z] Fold  [Tab] Split                 Filter:All
+ Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [#] Tags  [a] All MP  [z] Fold  [Tab] Split       Filter:All
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
   ▼ 1: Plugins (5 active)                       │ mcp.postgres  [ON (@acme-staging)]  (✎ native)  [★ UNAPPLIED]
     ▼ ● issue-tracker @team-plugins       acme  │ In PROJECT (billing): '@acme-staging'
@@ -370,7 +370,7 @@ Because `harnbay` relies exclusively on the Python 3.11+ standard library, a Hom
 class Harnbay < Formula
   desc "Per-directory MCP, plugin, skill, and rule manager for AI coding agents"
   homepage "https://github.com/yuri-karpovich/harnbay"
-  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.5.0.tar.gz"
+  url "https://github.com/yuri-karpovich/harnbay/archive/refs/tags/v0.5.1.tar.gz"
   sha256 "<TARBALL_SHA256>"
   license "MIT"
 

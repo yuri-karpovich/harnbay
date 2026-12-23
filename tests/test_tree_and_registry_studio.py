@@ -707,11 +707,110 @@ priority = 20
                 ("\u042e", ">"),  # Split wider (Shift)
                 ("\x04", "\x04"), # Ctrl+D preview scroll
                 ("\x15", "\x15"), # Ctrl+U preview scroll
+                ("\u2116", "#"),  # Russian Shift+3 -> # (Toggle tags)
+                ("#", "#"),       # ASCII # unchanged
                 ("j", "j"),       # ASCII unchanged
                 (259, 259),       # curses int keycode unchanged
             )
             for raw_k, want_k in expected_pairs:
                 self.assertEqual(normalize_hotkey(raw_k), want_k)
+        finally:
+            (self.reg_core / "catalog.toml").write_text(orig_core_cat, encoding="utf-8")
+
+    def test_tree_colored_tags_toggle_and_driver_badges(self) -> None:
+        proj = self.home / "projects/tagged-drivers"
+        proj.mkdir(parents=True)
+        (proj / ".harnbay.toml").write_text('[plugins]\ntracker-toolkit = true\n', encoding="utf-8")
+
+        orig_core_cat = (self.reg_core / "catalog.toml").read_text(encoding="utf-8")
+        try:
+            # Restrict `tracker-toolkit` (which bundles `mcp: tracker`) to `agy, codex` and give it multiple tags
+            rc, _, err = self._run(
+                "registry", "targets", "plugins.tracker-toolkit", "agy,codex", "--registry", "core", "--json"
+            )
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self._run(
+                "registry", "tag", "plugins.tracker-toolkit", "corp,ssh", "--registry", "core", "--json"
+            )
+            self.assertEqual(rc, 0, err)
+
+            cat = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+            tui = TuiModel(cat, proj, ("agy", "codex"), Store(cat), HistoryManager(self.home), initial_mode="project")
+            tui.set_all_tree_expanded(True)
+            self.assertTrue(tui.show_tags)
+
+            nodes = tui.tree_nodes()
+            pl_node = next(n for n in nodes if n.node_id == "plugin:tracker-toolkit@acme-tools")
+            pm_node = next(n for n in nodes if n.node_id == "plugin_mcp:tracker-toolkit@acme-tools:tracker")
+            self.assertEqual(pl_node.targets, ("agy", "codex"))
+            self.assertEqual(pm_node.targets, ("agy", "codex"))
+            self.assertIn("drivers:agy,codex", pm_node.subtitle)
+
+            pal = _UiPalette(
+                meta_key=50,
+                pending=40,
+                muted=10,
+                mp_colors=(101, 102),
+                mp_index_map={"acme-tools": 0},
+                tag_colors=(201, 202, 203, 204),
+                tag_index_map={"corp": 0, "personal": 1, "ssh": 2},
+            )
+
+            # 1. Each tag renders in its own unique color in Project mode & Preview, and driver badge uses meta_key
+            segs_on = _build_tree_row_segments(pl_node, "project", 92, pal, show_tags=True)
+            corp_attr = next(a for t, a in segs_on if "#corp" in t)
+            ssh_attr = next(a for t, a in segs_on if "#ssh" in t)
+            drv_attr = next(a for t, a in segs_on if "agy,codex" in t)
+            self.assertEqual(corp_attr, pal.tag_attr("corp"))
+            self.assertEqual(ssh_attr, pal.tag_attr("ssh"))
+            self.assertNotEqual(corp_attr, ssh_attr)
+            self.assertEqual(drv_attr, pal.meta_key)
+
+            # Preview inline `#tag` tokens share the same unique per-tag colors
+            hdr_segs = _colorize_preview_header_line("tags: #corp #ssh", is_first=False, is_studio_mode=False, pal=pal, known_mps=set())
+            self.assertEqual(next(a for t, a in hdr_segs if t == "#corp"), pal.tag_attr("corp"))
+            self.assertEqual(next(a for t, a in hdr_segs if t == "#ssh"), pal.tag_attr("ssh"))
+
+            # 2. Toggling `show_tags` off hides tags in both Project and Studio modes while keeping driver badges visible
+            self.assertFalse(tui.toggle_show_tags())
+            line_proj_off = _format_tree_left_line(pl_node, "project", 92, show_tags=tui.show_tags)
+            self.assertNotIn("#corp", line_proj_off)
+            self.assertNotIn("#ssh", line_proj_off)
+            self.assertIn("agy,codex", line_proj_off)
+            self.assertIn("agy,codex", _format_tree_left_line(pm_node, "project", 72, show_tags=tui.show_tags))
+
+            # 3. Narrow width still preserves the driver badge (compacted to `[agy,codex]`)
+            narrow_line = _format_tree_left_line(pl_node, "project", 52, show_tags=True)
+            self.assertIn("[agy,codex]", narrow_line)
+            self.assertLessEqual(disp_cols(narrow_line), 52)
+
+            # 4. Studio mode shows colored tags (toggleable), highlighted driver badge, and multi-variant parent tags
+            self.assertTrue(tui.toggle_show_tags())
+            tui.switch_mode("studio")
+            tui.set_all_tree_expanded(True)
+            s_nodes = tui.tree_nodes()
+            s_pl = next(n for n in s_nodes if n.node_id == "plugin:tracker-toolkit@acme-tools")
+            s_segs = _build_tree_row_segments(s_pl, "studio", 92, pal, show_tags=True)
+            self.assertEqual(next(a for t, a in s_segs if "agy,codex" in t), pal.meta_key)
+            self.assertEqual(next(a for t, a in s_segs if "#corp" in t), pal.tag_attr("corp"))
+            self.assertEqual(next(a for t, a in s_segs if "#ssh" in t), pal.tag_attr("ssh"))
+            s_off = _format_tree_left_line(s_pl, "studio", 92, show_tags=False)
+            self.assertNotIn("#corp", s_off)
+            self.assertIn("agy,codex", s_off)
+
+            s_git = next(n for n in s_nodes if n.node_id == "rule:git")
+            self.assertTrue(s_git.tags, "Multi-variant rule parent in Studio should aggregate its variant tags")
+
+            # 5. Persistent `[settings] show_tags = false` in catalog.local.toml is honored by TuiModel
+            local_cat = self.home / ".harnbay/catalog.local.toml"
+            local_cat.write_text("[settings]\nshow_tags = false\n", encoding="utf-8")
+            try:
+                cat_no_tags = load_catalog(self.home / ".harnbay/catalog.toml", home_dir=self.home)
+                self.assertFalse(cat_no_tags.show_tags)
+                tui_nt = TuiModel(cat_no_tags, proj, ("agy", "codex"), Store(cat_no_tags), HistoryManager(self.home))
+                self.assertFalse(tui_nt.show_tags)
+            finally:
+                local_cat.unlink(missing_ok=True)
         finally:
             (self.reg_core / "catalog.toml").write_text(orig_core_cat, encoding="utf-8")
 

@@ -508,13 +508,18 @@ def build_hierarchy_tree(
                     if raw_cfg
                     else (mcp_json_fp.read_text(encoding="utf-8") if mcp_json_fp.is_file() else "(bundled plugin MCP)")
                 )
+                pm_sub_bits: list[str] = []
+                if expected_v and expected_v != "default":
+                    pm_sub_bits.append(f"@{expected_v}")
+                if set(pspec.targets) != set(VALID_CLIENTS):
+                    pm_sub_bits.append(f"[drivers:{','.join(pspec.targets)}]")
                 pm_node = TreeNode(
                     node_id=f"plugin_mcp:{pspec.full_id}:{srv_name}",
                     parent_id=f"plugin:{pspec.full_id}",
                     depth=ch_depth,
                     kind="plugin_mcp",
                     title=f"mcp: {srv_name}",
-                    subtitle=f"@{expected_v}" if expected_v and expected_v != "default" else "",
+                    subtitle=" ".join(pm_sub_bits),
                     is_native=False,
                     origin_registry=pspec.origin_registry,
                     section="mcp",
@@ -527,6 +532,7 @@ def build_hierarchy_tree(
                     local_value=m_loc,
                     source_label=_src_lbl(m_item, m_loc),
                     tags=m_item.tags if m_item else pspec.tags,
+                    targets=pspec.targets,
                     preview_title=f"Bundled MCP `{srv_name}` in {pspec.full_id}",
                     preview_body=pm_preview,
                 )
@@ -549,9 +555,12 @@ def build_hierarchy_tree(
                     cnt_bits.append(f"{len(pspec.mcp_servers)} mcp")
                 if pspec.has_hooks:
                     cnt_bits.append("hook")
+                sub_parts: list[str] = []
+                if cnt_bits:
+                    sub_parts.append(f"({', '.join(cnt_bits)})")
                 if set(pspec.targets) != set(VALID_CLIENTS):
-                    cnt_bits.append("drivers:" + ",".join(pspec.targets))
-                p_sub = f"({', '.join(cnt_bits)})" if cnt_bits else ""
+                    sub_parts.append(f"[drivers:{','.join(pspec.targets)}]")
+                p_sub = " ".join(sub_parts)
 
             p_node = TreeNode(
                 node_id=f"plugin:{pspec.full_id}",
@@ -866,7 +875,11 @@ def build_hierarchy_tree(
                         enabled=bool(m_item and m_item.enabled),
                         local_value=m_loc,
                         source_label=_src_lbl(m_item, m_loc),
-                        tags=m_item.tags if m_item else (),
+                        tags=(
+                            m_item.tags
+                            if (m_item and m_item.enabled and m_item.tags)
+                            else tuple(sorted({t for _, vs in matching_vars for t in vs.tags}))
+                        ),
                         edit_path=p_cat,
                         edit_line=p_line,
                         toml_headers=tuple(f"mcp.{srv_name}.variants.{vn}" for vn, _ in matching_vars),
@@ -1029,7 +1042,11 @@ def build_hierarchy_tree(
                         enabled=bool(r_item and r_item.enabled),
                         local_value=r_loc,
                         source_label=_src_lbl(r_item, r_loc),
-                        tags=r_item.tags if r_item else (),
+                        tags=(
+                            r_item.tags
+                            if (r_item and r_item.enabled and r_item.tags)
+                            else tuple(sorted({t for _, vs in matching_rvars for t in vs.tags}))
+                        ),
                         edit_path=active_vs.path if active_vs.is_native else None,
                         edit_line=1 if active_vs.is_native else None,
                         toml_headers=tuple(f"rules.{rname}.variants.{vn}" for vn, _ in matching_rvars),

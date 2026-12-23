@@ -45,6 +45,7 @@ SETTINGS_KEYS = {
     "clients",
     "codex",
     "show_unpicked_plugins",
+    "show_tags",
 }
 CODEX_SETTINGS_KEYS = {"env_keys", "retired_env_keys", "project_doc_fallback_filenames"}
 TOP_CATALOG_KEYS = {
@@ -817,6 +818,7 @@ class Catalog:
         install_launchers: dict[str, Path],
         install_symlinks: dict[Path, Path],
         show_unpicked_plugins: bool = False,
+        show_tags: bool = True,
     ) -> None:
         self.catalog_path = catalog_path
         self.registries = registries
@@ -853,6 +855,7 @@ class Catalog:
         self.install_launchers = install_launchers
         self.install_symlinks = install_symlinks
         self.show_unpicked_plugins = show_unpicked_plugins
+        self.show_tags = show_tags
 
     @property
     def input_files(self) -> list[Path]:
@@ -1170,6 +1173,7 @@ def load_catalog(
     project_roots: tuple[Path, ...] = (expand_path("~/projects", resolved_home),)
     clients: tuple[str, ...] = ("agy", "codex")
     show_unpicked_plugins: bool = False
+    show_tags: bool = True
     codex_env_keys_acc: list[str] = []
     codex_retired_env_acc: set[str] = set()
     codex_fallbacks: tuple[str, ...] = ("CLAUDE.md",)
@@ -1232,6 +1236,10 @@ def load_catalog(
                 if not isinstance(settings["show_unpicked_plugins"], bool):
                     raise ConfigError("settings.show_unpicked_plugins must be a boolean.")
                 show_unpicked_plugins = settings["show_unpicked_plugins"]
+            if "show_tags" in settings:
+                if not isinstance(settings["show_tags"], bool):
+                    raise ConfigError("settings.show_tags must be a boolean.")
+                show_tags = settings["show_tags"]
             if "codex" in settings:
                 codex_cfg = expect_table(settings, "codex")
                 reject_unknown_keys(codex_cfg, CODEX_SETTINGS_KEYS, "settings.codex")
@@ -2153,4 +2161,5 @@ def load_catalog(
         install_launchers=install_launchers,
         install_symlinks=install_symlinks,
         show_unpicked_plugins=show_unpicked_plugins,
+        show_tags=show_tags,
     )

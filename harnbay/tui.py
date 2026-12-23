@@ -78,6 +78,7 @@ PROJECT_HELP_LINES = [
     "/                Search tree by name, @variant, or #tag (auto-expands matches)",
     "f                Cycle filter: All / Enabled / Available / Local",
     "a                Toggle showing marketplace plugins that are not in your registry yet",
+    "#                Toggle showing colored #tags in the tree",
     "i                Add / remove selected marketplace plugin in your registry",
     "c                Configure supported client drivers (agy, codex, claude) for a plugin or skill",
     "d                Auto-add unambiguous required dependencies [deps]",
@@ -106,6 +107,7 @@ STUDIO_HELP_LINES = [
     "1 / 2 / 3 / 4    Jump to Plugins / MCP Servers / Rules / Registry Config",
     "[ / ]            Filter by registry: ALL (merged) / core / work / personal ...",
     "a                Toggle showing marketplace plugins that are not in your registry yet",
+    "#                Toggle showing colored #tags in the tree",
     "i                Add / remove plugin in registry (or edit included plugins on marketplace)",
     "/                Search across all registries by name, @variant, or #tag",
     "",
@@ -151,7 +153,7 @@ LAYOUT_LABELS: dict[str, str] = {
 _QWERTY_CHARS = (
     "qwertyuiop[]asdfghjklzxcvbnm,."
     "QWERTYUIOP{}ASDFGHJKLZXCVBNM<>"
-    "sS]}oO"
+    "sS]}oO#"
 )
 _CYRILLIC_LAYOUT_CHARS = (
     "\u0439\u0446\u0443\u043a\u0435\u043d\u0433\u0448\u0449\u0437\u0445\u044a"
@@ -160,7 +162,7 @@ _CYRILLIC_LAYOUT_CHARS = (
     "\u0419\u0426\u0423\u041a\u0415\u041d\u0413\u0428\u0429\u0417\u0425\u042a"
     "\u0424\u042b\u0412\u0410\u041f\u0420\u041e\u041b\u0414"
     "\u042f\u0427\u0421\u041c\u0418\u0422\u042c\u0411\u042e"
-    "\u0456\u0406\u0457\u0407\u045e\u040e"
+    "\u0456\u0406\u0457\u0407\u045e\u040e\u2116"
 )
 _HOTKEY_LAYOUT_MAP: dict[int, int] = str.maketrans(_CYRILLIC_LAYOUT_CHARS, _QWERTY_CHARS)
 _HOTKEY_SHIFT_NORM: dict[int, int] = str.maketrans({"{": "[", "}": "]"})
@@ -378,6 +380,7 @@ class TuiModel:
         self.layout_mode: str = "auto"
         self.split_ratio: float = 0.48
         self.show_unpicked_plugins: bool = bool(catalog.show_unpicked_plugins)
+        self.show_tags: bool = bool(getattr(catalog, "show_tags", True))
         self.studio_reg_idx: int = 0
         if initial_registry:
             opts = self.studio_registry_options()
@@ -452,6 +455,14 @@ class TuiModel:
         else:
             self.status_message = "Hiding plugins not in registry. Press [a] to show all marketplace plugins."
         return self.show_unpicked_plugins
+
+    def toggle_show_tags(self) -> bool:
+        self.show_tags = not self.show_tags
+        if self.show_tags:
+            self.status_message = "Showing colored #tags in tree. Press [#] to hide."
+        else:
+            self.status_message = "Hiding #tags in tree. Press [#] to show."
+        return self.show_tags
 
     @property
     def target_dir(self) -> Path:
@@ -1230,7 +1241,9 @@ class TuiModel:
                 hdr.append(f"Registry: {target.origin_registry}{ov_s}")
             if target.tags:
                 hdr.append("Tags: " + " ".join(f"#{t}" for t in target.tags))
-            if target.section in ("skills", "plugins"):
+            if target.section in ("skills", "plugins") or (
+                target.kind == "plugin_mcp" and set(target.targets) != set(VALID_CLIENTS)
+            ):
                 hdr.append("Drivers: " + ", ".join(target.targets))
             if target.edit_path is not None:
                 ln_s = f" (line {target.edit_line})" if target.edit_line and target.edit_line > 1 else ""
@@ -1286,7 +1299,7 @@ class TuiModel:
             meta_bits.append("tags: " + " ".join(f"#{t}" for t in shown_tags))
         if item.via_plugin and (not is_var_child or (item.enabled and item.variant == target.variant)):
             meta_bits.append(f"via: {item.via_plugin}")
-        if target.section in ("skills", "plugins") and set(target.targets) != set(VALID_CLIENTS):
+        if (target.section in ("skills", "plugins") or target.kind == "plugin_mcp") and set(target.targets) != set(VALID_CLIENTS):
             meta_bits.append("drivers: " + ",".join(target.targets))
         if meta_bits:
             hdr.append(" · ".join(meta_bits))
@@ -2083,6 +2096,8 @@ class _UiPalette:
     muted: int = 0
     mp_colors: tuple[int, ...] = (0,)
     mp_index_map: dict[str, int] | None = None
+    tag_colors: tuple[int, ...] = (0,)
+    tag_index_map: dict[str, int] | None = None
 
     def mp_attr(self, mp_name: str, *, active: bool = True) -> int:
         if not self.mp_colors or self.mp_colors == (0,):
@@ -2095,9 +2110,44 @@ class _UiPalette:
             base = self.mp_colors[h % len(self.mp_colors)]
         return (base | curses.A_BOLD) if active else base
 
+    def tag_attr(self, tag_name: str) -> int:
+        if not self.tag_colors or self.tag_colors == (0,):
+            return self.tag
+        idx_map = self.tag_index_map or {}
+        if tag_name in idx_map:
+            return self.tag_colors[idx_map[tag_name] % len(self.tag_colors)]
+        h = zlib.crc32(tag_name.encode("utf-8"))
+        return self.tag_colors[h % len(self.tag_colors)]
 
-def _init_ui_palette(has_colors: bool, marketplace_names: tuple[str, ...]) -> _UiPalette:
+
+def _collect_known_tags(catalog: Catalog, nodes: list[TreeNode] | tuple[TreeNode, ...] = ()) -> set[str]:
+    tags: set[str] = set()
+    for pspec in catalog.plugins_by_id.values():
+        tags.update(pspec.tags)
+    for sk in catalog.skills.values():
+        tags.update(sk.tags)
+    for mp in catalog.marketplaces.values():
+        tags.update(mp.tags)
+    for rn in catalog.runners.values():
+        tags.update(rn.tags)
+    for m_ent in catalog.mcp.values():
+        for vs in m_ent.variants.values():
+            tags.update(vs.tags)
+    for r_ent in catalog.rules.values():
+        for vs in r_ent.variants.values():
+            tags.update(vs.tags)
+    for nd in nodes:
+        tags.update(nd.tags)
+    return tags
+
+
+def _init_ui_palette(
+    has_colors: bool,
+    marketplace_names: tuple[str, ...],
+    tag_names: tuple[str, ...] = (),
+) -> _UiPalette:
     mp_idx = {name: i for i, name in enumerate(sorted(set(marketplace_names)))}
+    tag_idx = {name: i for i, name in enumerate(sorted(set(tag_names)))}
     if not has_colors:
         return _UiPalette(
             normal=0,
@@ -2115,6 +2165,8 @@ def _init_ui_palette(has_colors: bool, marketplace_names: tuple[str, ...]) -> _U
             muted=curses.A_DIM,
             mp_colors=(0,),
             mp_index_map=mp_idx,
+            tag_colors=(0,),
+            tag_index_map=tag_idx,
         )
 
     curses.init_pair(1, curses.COLOR_GREEN, -1)
@@ -2140,6 +2192,14 @@ def _init_ui_palette(has_colors: bool, marketplace_names: tuple[str, ...]) -> _U
         curses.color_pair(6),
         curses.color_pair(2),
     ]
+    tag_cols: list[int] = [
+        curses.color_pair(5),
+        curses.color_pair(2),
+        curses.color_pair(6),
+        curses.color_pair(5) | curses.A_BOLD,
+        curses.color_pair(2) | curses.A_BOLD,
+        curses.color_pair(6) | curses.A_BOLD,
+    ]
 
     if getattr(curses, "COLORS", 8) >= 256:
         with suppress(curses.error):
@@ -2162,6 +2222,16 @@ def _init_ui_palette(has_colors: bool, marketplace_names: tuple[str, ...]) -> _U
             if ext_pairs:
                 mp_cols = ext_pairs
 
+            # 12 distinct readable xterm-256 tag badge colors (no collision with Active Green / Pending Yellow / Red / Muted Gray)
+            ext_tag_xterm = (183, 81, 215, 114, 211, 75, 179, 147, 117, 216, 150, 219)
+            ext_tag_pairs: list[int] = []
+            for offset, xcol in enumerate(ext_tag_xterm):
+                pnum = 30 + offset
+                curses.init_pair(pnum, xcol, -1)
+                ext_tag_pairs.append(curses.color_pair(pnum))
+            if ext_tag_pairs:
+                tag_cols = ext_tag_pairs
+
     return _UiPalette(
         normal=0,
         active_name=c_act_name,
@@ -2178,6 +2248,8 @@ def _init_ui_palette(has_colors: bool, marketplace_names: tuple[str, ...]) -> _U
         muted=c_muted,
         mp_colors=tuple(mp_cols),
         mp_index_map=mp_idx,
+        tag_colors=tuple(tag_cols),
+        tag_index_map=tag_idx,
     )
 
 
@@ -2263,11 +2335,16 @@ def _right_provenance_attr(right: str, is_pending: bool, pal: _UiPalette) -> int
     return pal.variant
 
 
+_DRIVERS_SUB_RE = re.compile(r"\s*\[drivers:[^\]]+\]")
+
+
 def _build_tree_row_segments(
     node: TreeNode,
     mode: str,
     width: int,
     pal: _UiPalette | None = None,
+    *,
+    show_tags: bool = True,
 ) -> list[tuple[str, int]]:
     p = pal or _UiPalette()
     if node.kind == "root":
@@ -2295,7 +2372,14 @@ def _build_tree_row_segments(
     mp_badge = ""
     mp_attr = p.muted
     sub_txt = f" {node.subtitle}" if node.subtitle else ""
-    sub_attr = p.meta_key if "[drivers:" in sub_txt else p.variant
+    sub_attr = p.variant
+    drv_badge = ""
+    drv_attr = p.meta_key
+    if node.section in ("plugins", "skills", "mcp") and set(node.targets) != set(VALID_CLIENTS):
+        drv_badge = f" [drivers:{','.join(node.targets)}]"
+        sub_txt = _DRIVERS_SUB_RE.sub("", sub_txt)
+        if sub_txt and not sub_txt.strip():
+            sub_txt = ""
 
     if mode == "project":
         if node.kind == "marketplace":
@@ -2352,6 +2436,7 @@ def _build_tree_row_segments(
                 mp_attr = p.mp_attr(node.variant, active=is_act)
             if is_pend:
                 sub_attr = p.pending
+                drv_attr = p.pending
 
             if is_pend:
                 if node.pending_label == "-> off":
@@ -2404,41 +2489,65 @@ def _build_tree_row_segments(
             ]
             sub_attr = p.muted
 
-        if sub_txt:
-            left_segs.append((sub_txt, sub_attr))
-            sub_txt = ""
-        if node.tags:
-            left_segs.append((" " + " ".join(f"#{t}" for t in node.tags[:2]), p.tag))
         right_txt = f"{{reg:{node.origin_registry}}}" if node.origin_registry else ""
         right_attr = p.meta_key if node.is_native else p.muted
 
-    # Responsive fitting: preserve item title + right provenance first; shorten `[drivers:...]` and `@marketplace` if narrow
+    tag_items: list[tuple[str, int]] = (
+        [(f" #{t}", p.tag_attr(t)) for t in node.tags]
+        if (show_tags and node.tags)
+        else []
+    )
+
+    # Responsive fitting: preserve title + driver badge + right provenance first; compact drivers/tags/marketplace when narrow
     base_left_w = _segs_width(left_segs)
     mp_w = disp_cols(mp_badge)
     sub_w = disp_cols(sub_txt)
+    drv_w = disp_cols(drv_badge)
+    tags_w = sum(disp_cols(t) for t, _ in tag_items)
     right_budget = (2 + disp_cols(right_txt)) if right_txt else 0
 
-    if right_txt and (base_left_w + mp_w + sub_w + right_budget > width):
+    if right_txt and (base_left_w + mp_w + sub_w + drv_w + tags_w + right_budget > width):
         right_txt = _compact_source_label(right_txt)
         right_budget = (2 + disp_cols(right_txt)) if right_txt else 0
 
-    if sub_txt and (base_left_w + mp_w + sub_w + right_budget > width) and "[drivers:" in sub_txt:
-        sub_txt = sub_txt.replace("[drivers:", "[")
-        sub_w = disp_cols(sub_txt)
+    if drv_badge and (base_left_w + mp_w + sub_w + drv_w + tags_w + right_budget > width):
+        drv_badge = drv_badge.replace("[drivers:", "[")
+        drv_w = disp_cols(drv_badge)
 
-    if mp_badge and (base_left_w + mp_w + sub_w + right_budget > width):
-        avail_mp = width - (base_left_w + sub_w + right_budget)
+    if mp_badge and (base_left_w + mp_w + sub_w + drv_w + right_budget > width):
+        avail_mp = width - (base_left_w + sub_w + drv_w + right_budget)
         if avail_mp >= 8:
             mp_badge = _fit(mp_badge, avail_mp)
         elif len(node.variants_available) > 1:
             mp_badge = _fit(mp_badge, max(5, avail_mp))
         else:
             mp_badge = ""
+        mp_w = disp_cols(mp_badge)
 
     if mp_badge:
         left_segs.append((mp_badge, mp_attr))
     if sub_txt:
         left_segs.append((sub_txt, sub_attr))
+    if drv_badge:
+        left_segs.append((drv_badge, drv_attr))
+
+    if tag_items:
+        tags_budget = width - (_segs_width(left_segs) + right_budget)
+        used_tags_w = 0
+        shown_tags = 0
+        for t_txt, t_attr in tag_items:
+            tw = disp_cols(t_txt)
+            if used_tags_w + tw <= tags_budget:
+                left_segs.append((t_txt, t_attr))
+                used_tags_w += tw
+                shown_tags += 1
+            else:
+                break
+        hidden_tags = len(tag_items) - shown_tags
+        if hidden_tags > 0:
+            more_s = f" +{hidden_tags}" if shown_tags > 0 else f" #+{hidden_tags}"
+            if used_tags_w + disp_cols(more_s) <= tags_budget:
+                left_segs.append((more_s, p.muted))
 
     if not right_txt or width < 28:
         return _fit_segments_to_width(left_segs, width, pad=False)
@@ -2452,8 +2561,8 @@ def _build_tree_row_segments(
     return [*padded_left, (" ", p.normal), *fitted_right]
 
 
-def _format_tree_left_line(node: TreeNode, mode: str, width: int) -> str:
-    return "".join(txt for txt, _ in _build_tree_row_segments(node, mode, width)).rstrip()
+def _format_tree_left_line(node: TreeNode, mode: str, width: int, *, show_tags: bool = True) -> str:
+    return "".join(txt for txt, _ in _build_tree_row_segments(node, mode, width, show_tags=show_tags)).rstrip()
 
 
 _INLINE_TOKEN_RE = re.compile(
@@ -2551,7 +2660,7 @@ def _colorize_inline_tokens(
             out.append((f"@{vname}", v_attr))
             out.append(("'", pal.muted))
         elif tok.startswith("#"):
-            out.append((tok, pal.tag))
+            out.append((tok, pal.tag_attr(tok[1:])))
         elif tok in ("=True", "=true"):
             out.append(("=", pal.muted))
             out.append((tok[1:], pal.on))
@@ -2722,7 +2831,11 @@ def run_curses_tui(model: TuiModel) -> int:
             curses.curs_set(0)
         curses.use_default_colors()
         has_colors = curses.has_colors()
-        pal = _init_ui_palette(has_colors, tuple(model.catalog.marketplaces))
+        pal = _init_ui_palette(
+            has_colors,
+            tuple(model.catalog.marketplaces),
+            tuple(sorted(_collect_known_tags(model.catalog))),
+        )
         c_title = pal.title
         c_on = pal.on
         c_warn = pal.pending
@@ -2884,6 +2997,7 @@ def run_curses_tui(model: TuiModel) -> int:
                 return
             known_mps = set(model.catalog.marketplaces)
             pal.mp_index_map = {nm: idx for idx, nm in enumerate(sorted(known_mps))}
+            pal.tag_index_map = {tg: idx for idx, tg in enumerate(sorted(_collect_known_tags(model.catalog)))}
             raw_hdr, edit_fp, _, is_ed, raw_prev_lines = model.tree_node_header_and_preview()
             title_wrapped = wrap_lines_to_width(raw_hdr[:1], pane_w)
             rest_hdr_wrapped = wrap_lines_to_width(raw_hdr[1:], pane_w)
@@ -3081,6 +3195,10 @@ def run_curses_tui(model: TuiModel) -> int:
             eff_layout = model.effective_layout(w, h)
             lay_tag = {"split": "Split", "stacked": "Stack", "tree": "Tree"}[eff_layout]
             flt_bits: list[str] = []
+            if set(model.clients) != set(VALID_CLIENTS):
+                flt_bits.append(f"Clients:{','.join(model.clients)}")
+            if not model.show_tags:
+                flt_bits.append("Tags:OFF")
             if model.show_unpicked_plugins:
                 flt_bits.append("AllMP:ON")
             if not is_studio:
@@ -3093,16 +3211,16 @@ def run_curses_tui(model: TuiModel) -> int:
             if is_studio:
                 jump_txt = _pick_fitting(
                     jump_avail,
-                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config  ·  [a] All MP  [z] Fold  [Tab] {lay_tag}",
-                    f"[1] Plugins [2] MCP [3] Rules [4] Config · [a] AllMP · [z] Fold · [Tab] {lay_tag}",
-                    f"[1..4] Jump · [a] AllMP · [Tab] {lay_tag}",
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  [4] Config  ·  [#] Tags  [a] All MP  [z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules [4] Config · [#] Tags [a] AllMP [z] Fold [Tab] {lay_tag}",
+                    f"[1..4] Jump · [#] Tags · [a] AllMP · [Tab] {lay_tag}",
                 )
             else:
                 jump_txt = _pick_fitting(
                     jump_avail,
-                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [a] All MP  [z] Fold  [Tab] {lay_tag}",
-                    f"[1] Plugins [2] MCP [3] Rules · [a] AllMP · [z] Fold · [Tab] {lay_tag}",
-                    f"[1..3] Jump · [a] AllMP · [Tab] {lay_tag}",
+                    f"Jump: [1] Plugins  [2] MCP  [3] Rules  ·  [#] Tags  [a] All MP  [z] Fold  [Tab] {lay_tag}",
+                    f"[1] Plugins [2] MCP [3] Rules · [#] Tags [a] AllMP [z] Fold [Tab] {lay_tag}",
+                    f"[1..3] Jump · [#] Tags · [a] AllMP · [Tab] {lay_tag}",
                 )
             _safe_addstr(stdscr, 3, 1, jump_txt, c_dim)
             if flt_info:
@@ -3217,6 +3335,8 @@ def run_curses_tui(model: TuiModel) -> int:
                 max_scroll = max(0, len(disp_modal) - (body_h - 2))
                 modal_scroll = max(0, min(modal_scroll, max_scroll))
                 known_mps_m = set(model.catalog.marketplaces)
+                pal.mp_index_map = {nm: idx for idx, nm in enumerate(sorted(known_mps_m))}
+                pal.tag_index_map = {tg: idx for idx, tg in enumerate(sorted(_collect_known_tags(model.catalog)))}
                 for idx, ln in enumerate(disp_modal[modal_scroll : modal_scroll + body_h - 2]):
                     out_ln = ln if modal_wrap else _slice_cols(ln, modal_hscroll, pane_mw)
                     s_trim = out_ln.lstrip()
@@ -3259,17 +3379,18 @@ def run_curses_tui(model: TuiModel) -> int:
                 start = max(0, model.tree_cursor - tree_h + 2) if nodes else 0
                 known_mps_t = set(model.catalog.marketplaces)
                 pal.mp_index_map = {nm: idx for idx, nm in enumerate(sorted(known_mps_t))}
+                pal.tag_index_map = {tg: idx for idx, tg in enumerate(sorted(_collect_known_tags(model.catalog, nodes)))}
                 if not nodes:
                     _safe_addstr(stdscr, body_top + 1, 3, "No items match the current filter.", c_dim)
                 for vis_i, node in enumerate(nodes[start : start + tree_h]):
                     idx = start + vis_i
                     is_sel = idx == model.tree_cursor
                     if is_sel:
-                        rendered_ln = _format_tree_left_line(node, model.mode, avail_w)
+                        rendered_ln = _format_tree_left_line(node, model.mode, avail_w, show_tags=model.show_tags)
                         sel_attr = (c_warn | curses.A_REVERSE) if (not is_studio and node.is_pending) else (curses.A_REVERSE | curses.A_BOLD)
                         _safe_addstr(stdscr, body_top + vis_i, 1, _pad_cols(rendered_ln, avail_w), sel_attr)
                     else:
-                        row_segs = _build_tree_row_segments(node, model.mode, avail_w, pal)
+                        row_segs = _build_tree_row_segments(node, model.mode, avail_w, pal, show_tags=model.show_tags)
                         _draw_segments(stdscr, body_top + vis_i, 1, row_segs, avail_w, pad=True)
 
                 if eff_layout == "split":
@@ -3545,6 +3666,8 @@ def run_curses_tui(model: TuiModel) -> int:
                     model.switch_mode()
                 elif key == "a":
                     model.toggle_show_unpicked_plugins()
+                elif key == "#":
+                    model.toggle_show_tags()
                 elif key == "\t":
                     model.cycle_layout_mode()
                 elif key in (",", "<"):
